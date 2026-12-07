@@ -1,5 +1,10 @@
 # Changelog
 
+## [v0.4.6](https://github.com/go-to-k/markgate/compare/v0.4.5...v0.4.6) - 2026-12-07
+
+- ci: run releases in a protected environment and pin actions to SHAs by @go-to-k in https://github.com/go-to-k/markgate/pull/92
+- ci: mint the homebrew-tap token from a GitHub App by @go-to-k in https://github.com/go-to-k/markgate/pull/94
+
 ## [v0.4.5](https://github.com/go-to-k/markgate/compare/v0.4.4...v0.4.5) - 2026-11-11
 
 - ci: hold Dependabot version updates back for 7 days after a release by @go-to-k in https://github.com/go-to-k/markgate/pull/88
