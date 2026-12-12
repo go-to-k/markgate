@@ -1,0 +1,1105 @@
+warning: Untrusted project-local configuration is disabled. Run `codex exec --trust` to allow project configuration and MCP servers for this and future chats in the project, including MCP commands outside the sandbox. Explicitly untrusted projects must have their trust setting updated first.
+OpenAI Codex v0.177.3
+--------
+workdir: /Users/goto/pc/github/markgate-guard-fix
+model: gpt-6.3-astra
+provider: openai
+approval: on-request
+sandbox: read-only
+reasoning effort: none
+reasoning summaries: none
+session id: 01a26b2e-1c87-7b13-bf2b-8c709b817a4d
+--------
+user
+Review the changes on this branch against origin/main (git diff origin/main...HEAD). Hunt for any command input that still bypasses guard-main-branch / e2e-pre-merge under Claude Code or Codex payloads, and other bugs. Report must-fix / optional with file:line.
+warning: Combined user instructions use 53416 bytes, above the 32768-byte `project_doc_max_bytes` setting. The total includes global and thread instructions. The limit applies only to project files.
+warning: Combined user instructions use 53416 bytes, above the 32768-byte `project_doc_max_bytes` setting. The total includes global and thread instructions. The limit applies only to project files.
+exec
+/bin/zsh -lc 'pwd; git diff --stat origin/main...HEAD; find . -name "AGENTS*.md"; which claude; cat .claude/hooks/lib/command-scan.sh' in /Users/goto/pc/github/markgate-guard-fix
+ succeeded in 0ms:
+/Users/goto/pc/github/markgate-guard-fix
+ .claude/hooks/dogfood-hooks.test.sh     |  86 ++++++++++++-
+ .claude/hooks/e2e-pre-merge.sh          |  79 ++++++++++--
+ .claude/hooks/guard-main-branch.sh      | 144 ++++++++++++---------
+ .claude/hooks/guard-main-branch.test.sh | 215 +++++++++++++++++++++++++++-----
+ .claude/hooks/lib/command-scan.sh       | 173 +++++++++++++++++++++++++
+ .claude/scripts/agent-parity.sh         |  16 +++
+ .claude/settings.json                   |   3 +-
+ .codex/hooks.json                       |   3 +-
+ AGENTS.md                               |  84 +++++++++----
+ 9 files changed, 671 insertions(+), 132 deletions(-)
+./AGENTS.md
+/Users/goto/.vite-plus/bin/claude
+# Shared by the PreToolUse hooks that gate a shell command by what it
+# runs (guard-main-branch.sh, e2e-pre-merge.sh). Sourced, not executed.
+#
+# The hooks do not parse shell; they pattern-match the command text.
+# That is only safe if every way of reaching the same pattern is either
+# normalized away here or refused, so this file owns the whole
+# mechanism and the hooks only supply patterns:
+#
+#   cmd_views   turns the raw command into the text the patterns run on
+#   cmd_match   runs one ERE against it, case-insensitively
+#
+# Direction of every ambiguity: towards a match (fail closed). A false
+# positive costs one rephrased command; a miss puts a commit on main.
+#
+# What cmd_views does, and why:
+#
+# 1. Joins backslash-newline continuations, so `git \<NL> commit` is
+#    one line again (grep is line-oriented; the shell is not).
+# 2. Removes heredoc BODIES -- data the outer shell never executes, so
+#    writing a script that merely contains `git commit` (#81) is not
+#    mistaken for running one. The opener is found by a quote-, `$(`-,
+#    backtick- and arithmetic-aware scan, so `<<<` here-strings,
+#    `"<<X"`, `'<<X'` and `$((1<<n))` are not openers (#99). Bodies are
+#    kept (analyzed) when:
+#      - any heredoc never meets its closing delimiter line, or
+#      - the command, outside the bodies, invokes anything that could
+#        execute a body or a file written from one (a shell, eval,
+#        source, an interpreter, a path in command position, ...).
+#        `bash <<EOF` and `cat > x <<EOF ...; ./x` are both real runs.
+# 3. Emits every surviving line twice: as written, and with all quote
+#    and backslash characters deleted. The second copy is what the
+#    shell's quote removal produces for `g"it" 'commit'`, `\git`,
+#    `git "commit"`; the first keeps quoted option values with spaces
+#    (`git -C "my dir" commit`) intact.
+#
+# Out of reach by design (documented in AGENTS.md): commands assembled
+# at run time (eval of decoded text, a script file on disk), shell
+# aliases/functions from the user's profile, and git config read from a
+# file named by an environment variable.
+
+cmd_views() {
+  local text
+  text=$(awk '
+    function push(k) { st[++sp] = k; ad[sp] = 0 }
+    function pop() { if (sp > 0) sp-- }
+    function isblank(ch) { return ch == " " || ch == "\t" }
+    function ismeta(ch) { return ch == ";" || ch == "&" || ch == "|" || ch == "(" || ch == ")" || ch == "<" || ch == ">" }
+    # Scans one non-body line, carrying quote / substitution state across
+    # lines, and queues the delimiter of every heredoc opener on it.
+    function scan(line,    i, n, c, two, three, j, d, q, prev) {
+      n = length(line)
+      i = 1
+      while (i <= n) {
+        c = substr(line, i, 1); two = substr(line, i, 2); three = substr(line, i, 3)
+        k = (sp > 0) ? st[sp] : "top"
+        if (k == "sq") { if (c == "\047") pop(); i++; continue }
+        if (k == "arith") {
+          if (c == "(") ad[sp]++
+          else if (c == ")") { ad[sp]--; if (ad[sp] <= 0) pop() }
+          i++; continue
+        }
+        if (k == "dq") {
+          if (c == "\\") { i += 2; continue }
+          if (c == "\"") { pop(); i++; continue }
+          if (three == "$((") { push("arith"); ad[sp] = 2; i += 3; continue }
+          if (two == "$(") { push("sub"); i += 2; continue }
+          if (c == "`") { push("bq"); i++; continue }
+          i++; continue
+        }
+        # unquoted: top level, $( ... ), ( ... ), ` ... `
+        if (c == "\\") { i += 2; continue }
+        if (c == "\047") { push("sq"); i++; continue }
+        if (c == "\"") { push("dq"); i++; continue }
+        if (c == "`") { if (k == "bq") pop(); else push("bq"); i++; continue }
+        if (three == "$((") { push("arith"); ad[sp] = 2; i += 3; continue }
+        if (two == "((") { push("arith"); ad[sp] = 2; i += 2; continue }
+        if (two == "$(") { push("sub"); i += 2; continue }
+        if (c == "(") { push("sub"); i++; continue }
+        if (c == ")") { if (k == "sub") pop(); i++; continue }
+        if (c == "#") {
+          prev = (i == 1) ? " " : substr(line, i - 1, 1)
+          if (isblank(prev) || ismeta(prev)) return
+          i++; continue
+        }
+        if (three == "<<<") { i += 3; continue }
+        if (two == "<<") {
+          j = i + 2
+          if (substr(line, j, 1) == "-") j++
+          while (j <= n && isblank(substr(line, j, 1))) j++
+          d = ""; quoted = 0
+          while (j <= n) {
+            c = substr(line, j, 1)
+            if (isblank(c) || ismeta(c)) break
+            if (c == "\\") { d = d substr(line, j + 1, 1); j += 2; quoted = 1; continue }
+            if (c == "\047" || c == "\"") {
+              q = c; j++; quoted = 1
+              while (j <= n && substr(line, j, 1) != q) { d = d substr(line, j, 1); j++ }
+              j++; continue
+            }
+            d = d c; j++
+          }
+          if (d != "") { delim[++nd] = d; dquoted[nd] = quoted }
+          i = j; continue
+        }
+        i++
+      }
+    }
+    # A line ending in an odd number of backslashes continues on the next
+    # one -- except inside a heredoc whose delimiter was quoted, where
+    # bash keeps the backslash and the line break as data.
+    {
+      if (held != "") { $0 = held $0; held = "" }
+      odd = (match($0, /\\+$/) && RLENGTH % 2 == 1)
+      if (odd && !(inbody && dquoted[cur])) { held = substr($0, 1, length($0) - 1); next }
+      line[++nl] = $0
+      if (cur <= nd && nd > 0 && inbody) {
+        body[nl] = 1
+        t = $0; sub(/^[[:space:]]+/, "", t); sub(/[[:space:]]+$/, "", t)
+        if (t == delim[cur]) {
+          cur++
+          if (cur > nd) { inbody = 0; nd = 0 }
+        }
+        next
+      }
+      scan($0)
+      if (nd > 0) { inbody = 1; cur = 1 }
+    }
+    END {
+      if (held != "") { line[++nl] = held; body[nl] = inbody }
+      keep = inbody   # an unterminated heredoc: strip nothing
+      if (!keep) {
+        for (i = 1; i <= nl; i++) {
+          if (body[i]) continue
+          # In command position only, so a PR or issue title that says
+          # "bash" or "script" does not count. Wrappers (env, xargs,
+          # sudo, ...) run whatever follows them, so they count too.
+          if (line[i] ~ /(^|[;&|(`{!])[[:space:]]*([A-Za-z_][A-Za-z0-9_]*=[^[:space:]]*[[:space:]]+)*(sh|bash|zsh|dash|ksh|mksh|fish|csh|tcsh|eval|source|exec|command|builtin|env|time|nice|nohup|timeout|xargs|parallel|find|watch|ssh|python[0-9.]*|node|deno|bun|npm|npx|pnpm|yarn|perl|ruby|php|awk|gawk|mawk|sed|make|gmake|just|task|go|cargo|rake|gradle|mvn|osascript|expect|script|su|sudo|doas|docker|podman|kubectl|git)([^[:alnum:]_.-]|$)/) keep = 1
+          if (line[i] ~ /(^|[;&|(`{!])[[:space:]]*([A-Za-z_][A-Za-z0-9_]*=[^[:space:]]*[[:space:]]+)*[^[:space:];&|()<>]*\//) keep = 1
+          if (line[i] ~ /(^|[;&|(`{!])[[:space:]]*\.[[:space:]]/) keep = 1
+        }
+      }
+      for (i = 1; i <= nl; i++) if (keep || !body[i]) print line[i]
+    }
+  ')
+  printf '%s\n' "$text"
+  printf '%s\n' "$text" | tr -d "\"'\\\\"
+}
+
+# cmd_match <ERE> -- true if the ERE matches any line of the views of the
+# command on stdin. Case-insensitive: macOS resolves `GIT` to git.
+cmd_match() {
+  grep -iEq -- "$1"
+}
+
+# Building blocks for the hooks' patterns. S = one blank; B = what may
+# stand left of a program name (start, a blank, a separator, a quote,
+# `$(`, a backtick, a brace); P_PREFIX = an optional directory, so
+# `/usr/bin/git` counts; X = one shell word with its quoting intact.
+CS_S='[[:space:]]'
+CS_B='(^|[[:space:];&|()`{}!<>"'"'"'])'
+CS_P_PREFIX='([^[:space:];&|()`<>"'"'"']*/)?'
+CS_X='("([^"\\]|\\.)*"|'"'"'[^'"'"']*'"'"'|\\.|[$<]\(([^()]|\([^()]*\))*\)|[^[:space:];&|()<>"'"'"'\\])+'
+# An option whose value holds a substitution X could not take apart
+# (nested deeper than one level): the words after it are unknowable.
+CS_OPAQUE_OPT='[[:space:]]+-[^[:space:]]*([[:space:]]+)?[^[:space:]]*([$<]\(|`)'
+# End of a verb word: a blank, a separator, a quote, a backtick, or EOL.
+CS_END='([[:space:];&|()<>`"'"'"']|$)'
+# Command position: the start of a simple command, after any VAR=value
+# prefixes and a few transparent wrappers.
+CS_CMDPOS='(^|[;&|(`{!]|[[:space:]](command|builtin|exec|env|nohup|nice|time|sudo|doas|xargs))[[:space:]]*([A-Za-z_][A-Za-z0-9_]*=[^[:space:]]*[[:space:]]+)*'
+# A command-position word holding an expansion (`$GIT`, `"$(which git)"`,
+# `g$'i't`): the program it runs is unknowable here.
+CS_DYN_PROG="${CS_CMDPOS}"'[^[:space:];&|<>]*[$`]'
+
+exec
+/bin/zsh -lc "cat -n .claude/hooks/guard-main-branch.sh; cat -n .claude/hooks/e2e-pre-merge.sh; nl -ba AGENTS.md | sed -n '244,310p'; git show origin/main:.claude/hooks/guard-main-branch.sh | head -90" in /Users/goto/pc/github/markgate-guard-fix
+ succeeded in 0ms:
+     1	#!/bin/bash
+     2	# PreToolUse hook: refuse mutating git commands on main.
+     3	#
+     4	# After a PR merges, local state can drift — the remote deleted the
+     5	# feature branch, but the old branch is still checked out, or a
+     6	# checkout to main slipped in unnoticed. Claude then commits to main
+     7	# locally. The project's branch-protection rule rejects the push, so
+     8	# the commit has to be unwound (cherry-pick to a new branch, reset
+     9	# main). This hook catches the mistake at commit time.
+    10	#
+    11	# Blocks `git commit` / `push` / `merge` / `rebase` / `cherry-pick` /
+    12	# `revert` / `am` (and git aliases for them) when the current branch is
+    13	# `main`. Exits 2 so the client surfaces it as a blocking error and the
+    14	# agent sees the diagnostic. Exits 0 silently on non-git or off-main
+    15	# commands.
+    16	#
+    17	# Input (stdin): the tool-use JSON from Claude Code or Codex; we need
+    18	# .tool_input.command.
+    19	
+    20	set -u
+    21	input=$(cat)
+    22	command=$(printf '%s' "$input" | jq -r '.tool_input.command // empty')
+    23	
+    24	# Matched anywhere in the command, not only at the start: these arrive
+    25	# inside a compound far more often than alone
+    26	# (`git add -A && git commit ...`), and a prefix-only match let exactly
+    27	# that through once (#80). The global-option run covers `git -C <dir>
+    28	# commit`, `git --git-dir .git commit` and `git -c k=v commit`, which is
+    29	# how the mistake reaches a repo the shell is not sitting in. Requiring a
+    30	# word end after the verb keeps read-only lookalikes out (`git
+    31	# merge-tree`), and anchoring the left side keeps `mygit commit` and
+    32	# `git log --grep commit` out.
+    33	#
+    34	# The text is normalized first (lib/command-scan.sh: continuations,
+    35	# heredoc bodies, quote removal); that file says why each step is safe.
+    36	# Quoted strings are NOT excised: `bash -c "git commit"` is a real
+    37	# commit. A heredoc body is excised because the shell never executes
+    38	# it -- and kept whenever something in the command might.
+    39	# shellcheck source=lib/command-scan.sh
+    40	. "$(dirname "${BASH_SOURCE[0]}")/lib/command-scan.sh"
+    41	
+    42	views=$(printf '%s' "$command" | cmd_views)
+    43	
+    44	# A command that mentions neither git nor an expansion in command
+    45	# position cannot reach a git write: skip the branch and config lookups.
+    46	if ! printf '%s' "$views" | cmd_match "git|${CS_DYN_PROG}"; then
+    47	  exit 0
+    48	fi
+    49	
+    50	# Claude Code exports CLAUDE_PROJECT_DIR; Codex does not, so fall back to
+    51	# the repo holding the session's cwd (both clients send .cwd).
+    52	project_dir=${CLAUDE_PROJECT_DIR:-}
+    53	if [ -z "$project_dir" ]; then
+    54	  cwd=$(printf '%s' "$input" | jq -r '.cwd // empty')
+    55	  project_dir=$(git -C "${cwd:-.}" rev-parse --show-toplevel 2>/dev/null || echo .)
+    56	fi
+    57	cd "$project_dir" || exit 0
+    58	
+    59	branch=$(git branch --show-current 2>/dev/null || echo "")
+    60	[ "$branch" = "main" ] || exit 0
+    61	
+    62	# The verbs that create commits on, or move, the current branch.
+    63	verbs='commit|push|merge|rebase|cherry-pick|revert|am'
+    64	# A git alias for one of them -- or for a shell command (`!...`), which
+    65	# could be anything -- is the same verb under another name. The
+    66	# expansion is followed through leading options (`-c k=v commit`) and
+    67	# through other aliases, a few levels deep. Config variable names are
+    68	# alphanumerics and `-` only, so a name is safe to splice into the ERE.
+    69	aliases=$(git config --get-regexp '^alias\.' 2>/dev/null | awk -v v="^(${verbs})$" '
+    70	  { name = substr($1, 7); $1 = ""; sub(/^[ \t]+/, ""); ex[name] = $0; names[++n] = name }
+    71	  function target(e,    w, k, m) {
+    72	    m = split(e, w, /[ \t]+/)
+    73	    for (k = 1; k <= m; k++) {
+    74	      if (w[k] == "") continue
+    75	      if (w[k] ~ /^-[cC]$/ || w[k] ~ /^--(git-dir|work-tree|namespace|config-env|super-prefix|attr-source)$/) { k++; continue }
+    76	      if (w[k] ~ /^-/) continue
+    77	      return w[k]
+    78	    }
+    79	    return ""
+    80	  }
+    81	  END {
+    82	    for (i = 1; i <= n; i++) {
+    83	      e = ex[names[i]]; hit = 0
+    84	      for (depth = 0; depth < 5; depth++) {
+    85	        if (e ~ /^[ \t]*!/) { hit = 1; break }
+    86	        t = target(e)
+    87	        if (t ~ v) { hit = 1; break }
+    88	        if (!(t in ex)) break
+    89	        e = ex[t]
+    90	      }
+    91	      if (hit && names[i] ~ /^[A-Za-z0-9-]+$/) printf "|%s", names[i]
+    92	    }
+    93	  }')
+    94	verbs="${verbs}${aliases}"
+    95	
+    96	S=$CS_S
+    97	X=$CS_X
+    98	git_prog="${CS_B}${CS_P_PREFIX}git"
+    99	# Global options: the value-taking ones (git matches these names exactly,
+   100	# no abbreviations; the value may be attached or separate), then any
+   101	# boolean flag.
+   102	git_opts="(${S}+(-[cC]${S}*${X}|--(git-dir|work-tree|namespace|config-env|super-prefix|attr-source)(=${X}|${S}+${X})|-[pPvh]|--[A-Za-z][A-Za-z0-9-]*(=${X})?))*"
+   103	deny=(
+   104	  # git [opts] <verb>
+   105	  "${git_prog}${git_opts}${S}+(${verbs})${CS_END}"
+   106	  # git [opts] <subcommand only known at run time>: `git $V`, `git {commit,}`
+   107	  "${git_prog}${git_opts}${S}+[^[:space:];&|()<>]*[\$\`{*?[]"
+   108	  # an option value holding a substitution too deep to take apart,
+   109	  # then a verb anywhere after it: `git -C $(dirname $(pwd)) commit`
+   110	  "${git_prog}${git_opts}${CS_OPAQUE_OPT}.*${CS_B}(${verbs})${CS_END}"
+   111	  # an alias defined inline for this one call
+   112	  "${git_prog}${git_opts}${S}+(-c${S}*|--config-env(=|${S}+))[\"']?alias\."
+   113	  "GIT_CONFIG_(PARAMETERS|KEY_[0-9]+)=.*alias\."
+   114	  # a program that is itself an expansion (`$GIT commit`), then a verb
+   115	  "${CS_DYN_PROG}.*${CS_B}(${verbs})${CS_END}"
+   116	)
+   117	for re in "${deny[@]}"; do
+   118	  if printf '%s' "$views" | cmd_match "$re"; then
+   119	    printf '[markgate hook] Refusing `%s` on main.\n' "$command" >&2
+   120	    printf 'Create or switch to a feature branch first (e.g. git checkout -b docs/short-name).\n' >&2
+   121	    exit 2
+   122	  fi
+   123	done
+   124	
+   125	exit 0
+     1	#!/bin/bash
+     2	# PreToolUse hook: run the full E2E verification before `gh pr merge`.
+     3	#
+     4	# Dogfoods markgate itself: the script is wrapped in `markgate run` so
+     5	# unchanged repos skip the run entirely (~0.1s skip), and a real run
+     6	# only happens when the source has changed since the last successful
+     7	# E2E pass. The marker key is `hook-e2e-pre-merge`, scoped under
+     8	# `.git/markgate/` (default state-dir, git-ignored).
+     9	#
+    10	# Triggers on Bash invocations that run `gh pr merge` anywhere in the
+    11	# command (also `gh -R o/r pr merge`, a gh alias for it, and `gh api` on
+    12	# a pull's merge endpoint), with the same normalization as
+    13	# guard-main-branch.sh (lib/command-scan.sh). On test failure, or when
+    14	# the run exceeds its time budget, prints a summary to stderr and exits
+    15	# 2 so the client surfaces it as blocking feedback. On unmatched
+    16	# commands or a clean E2E (incl. cached skip), exits 0 silently.
+    17	#
+    18	# Time budget: a client that times a hook out lets the tool call
+    19	# through (Codex documents this for PreToolUse; Claude Code treats a
+    20	# timeout as a non-blocking error), so a run must never reach the hook
+    21	# timeout. Both configs set it explicitly to 600s; the E2E run is
+    22	# killed at MARKGATE_E2E_BUDGET_SEC (default 300s, a full run takes
+    23	# ~25s) and the merge is refused instead.
+    24	#
+    25	# Input (stdin): the tool-use JSON from Claude Code or Codex; we need
+    26	# .tool_input.command.
+    27	
+    28	set -u
+    29	input=$(cat)
+    30	command=$(printf '%s' "$input" | jq -r '.tool_input.command // empty')
+    31	
+    32	# shellcheck source=lib/command-scan.sh
+    33	. "$(dirname "${BASH_SOURCE[0]}")/lib/command-scan.sh"
+    34	
+    35	views=$(printf '%s' "$command" | cmd_views)
+    36	if ! printf '%s' "$views" | cmd_match "gh|${CS_DYN_PROG}"; then
+    37	  exit 0
+    38	fi
+    39	
+    40	S=$CS_S
+    41	X=$CS_X
+    42	gh_prog="${CS_B}${CS_P_PREFIX}gh"
+    43	# Flags gh accepts before or between `pr` and `merge`; only -R/--repo
+    44	# takes a separate value there.
+    45	gh_opts="(${S}+(-R${S}*${X}|--repo(=${X}|${S}+${X})|--?[A-Za-z][A-Za-z0-9-]*(=${X})?))*"
+    46	pr_merge="pr${gh_opts}${S}+merge${CS_END}"
+    47	# A gh alias whose expansion is `pr merge ...` or a shell command.
+    48	gh_aliases=$(gh alias list 2>/dev/null | awk -F': ' '
+    49	  $1 ~ /^[A-Za-z0-9_-]+$/ && ($2 ~ /^!/ || $2 ~ /(^|[[:space:]])pr[[:space:]]+(.*[[:space:]])?merge([[:space:]]|$)/) { printf "|%s", $1 }')
+    50	match=
+    51	for re in \
+    52	  "${gh_prog}${gh_opts}${S}+${pr_merge}" \
+    53	  "${gh_prog}${gh_opts}${S}+api${CS_END}.*(pulls/[^[:space:]]*/merge|mergePullRequest)" \
+    54	  "${CS_DYN_PROG}.*${CS_B}${pr_merge}" \
+    55	  "${gh_prog}${S}+[^;&|]*([\$<]\(|\`)[^;&|]*${CS_B}merge${CS_END}" \
+    56	  ${gh_aliases:+"${gh_prog}${gh_opts}${S}+(${gh_aliases#|})${CS_END}"}; do
+    57	  if printf '%s' "$views" | cmd_match "$re"; then match=1; break; fi
+    58	done
+    59	[ -n "$match" ] || exit 0
+    60	
+    61	# Claude Code exports CLAUDE_PROJECT_DIR; Codex does not, so fall back to
+    62	# the repo holding the session's cwd (both clients send .cwd).
+    63	project_dir=${CLAUDE_PROJECT_DIR:-}
+    64	if [ -z "$project_dir" ]; then
+    65	  cwd=$(printf '%s' "$input" | jq -r '.cwd // empty')
+    66	  project_dir=$(git -C "${cwd:-.}" rev-parse --show-toplevel 2>/dev/null || echo .)
+    67	fi
+    68	cd "$project_dir" || exit 0
+    69	
+    70	budget=${MARKGATE_E2E_BUDGET_SEC:-300}
+    71	# Job control gives the run its own process group, so the watchdog can
+    72	# stop `go run`, markgate and e2e.sh together.
+    73	set -m
+    74	go run ./cmd/markgate run hook-e2e-pre-merge -- \
+    75	  bash .claude/scripts/e2e.sh 1>&2 &
+    76	run=$!
+    77	set +m
+    78	# The watchdog fires once, after the budget, and then exits; while it is
+    79	# still alive the run finished in time. Its own sleep is killed with it.
+    80	( sleep "$budget" & s=$!
+    81	  trap 'kill "$s" 2>/dev/null; exit 0' TERM
+    82	  wait "$s"
+    83	  kill -TERM -- "-$run" 2>/dev/null ) &
+    84	watchdog=$!
+    85	# The run is in its own process group, so a client that kills this hook
+    86	# (a cancel) would leave it running unbounded; take it down too.
+    87	trap 'kill -TERM -- "-$run" "$watchdog" 2>/dev/null; exit 2' INT TERM HUP
+    88	wait "$run"
+    89	rc=$?
+    90	if kill "$watchdog" 2>/dev/null; then
+    91	  wait "$watchdog" 2>/dev/null
+    92	else
+    93	  printf '\n[markgate hook] E2E suite did not finish within %ss before `%s`; refusing the merge.\n' "$budget" "$command" >&2
+    94	  exit 2
+    95	fi
+    96	if [ "$rc" != 0 ]; then
+    97	  printf '\n[markgate hook] E2E suite failed before `%s`. ' "$command" >&2
+    98	  printf 'Fix the failures above (or rerun the e2e skill) before merging.\n' >&2
+    99	  exit 2
+   100	fi
+   101	exit 0
+   244	  the project's branch-protection rule catches at push time but only
+   245	  after the commit has already landed locally (expensive to unwind).
+   246	  Exits 2 with a message pointing at the fix
+   247	  (`git checkout -b <feature-branch>`). Matches the verb anywhere in
+   248	  the command, not just at the start: these almost always arrive
+   249	  inside a compound (`git add -A && git commit ...`), and a
+   250	  prefix-only match let exactly that through once. Global options are
+   251	  matched too (`git -C <dir> commit`, `git --git-dir .git commit`),
+   252	  since operating on the repo from another cwd is how the mistake
+   253	  happens in the first place.
+   254	- `hooks/lib/command-scan.sh` is the command-text normalization both
+   255	  Bash gates share, so a shape fixed for one is fixed for both. It
+   256	  joins `\`-newline continuations, removes heredoc bodies (found by a
+   257	  quote-, `$(`- and arithmetic-aware scan, so `<<<`, `"<<X"` and
+   258	  `$((1<<n))` are not openers), and matches every line both as written
+   259	  and with quotes and backslashes removed (`g"it" 'commit'`). Every
+   260	  ambiguity resolves towards a match: an unterminated heredoc, or one
+   261	  the command might execute (`bash <<EOF`, a shell or interpreter or a
+   262	  path in command position anywhere in the command), keeps its body;
+   263	  a subcommand or program that is an expansion (`git $V`, `$GIT
+   264	  commit`), or a verb after an option value holding a substitution
+   265	  too nested to take apart, is refused. Git aliases are followed
+   266	  through leading options and other aliases. Quoted strings are deliberately not excised:
+   267	  `bash -c "git commit"` is a real commit.
+   268	  Residual, by design — the gates read the command text, not what
+   269	  runs: a command built at run time from decoded or computed text
+   270	  (`eval "$(… | base64 -d)"`), a script file already on disk, a shell
+   271	  alias or function from the user's profile, and git config pulled in
+   272	  through an environment variable (`GIT_CONFIG_GLOBAL=f`) all pass.
+   273	  They guard against a mistaken command, not a hostile one;
+   274	  branch protection is the enforcement.
+   275	- `hooks/guard-main-branch.test.sh` is the matrix for the above. Run
+   276	  it after touching that hook or the lib: `bash
+   277	  .claude/hooks/guard-main-branch.test.sh` (exit code = failures;
+   278	  `VERBOSE=1` lists passes). It asserts **both** directions, because
+   279	  the hook has failed in both — missing real commits, and blocking a
+   280	  file write — and each failure is silent in its own way: a miss puts
+   281	  a commit on `main`, a false positive teaches the reader to route
+   282	  around the guard. Cases are classes, not single inputs: every git
+   283	  spelling (separators, global options, paths, quoting, wrappers) and
+   284	  every context (compounds, substitutions, `-c` strings, here-strings,
+   285	  heredoc shapes) runs with every verb, under both payloads. Add a
+   286	  new shape to the class table, not as a one-off case.
+   287	- `hooks/e2e-pre-merge.sh` is a PreToolUse hook on Bash: before any
+   288	  command that runs `gh pr merge` (anywhere in it, same normalization
+   289	  as above, plus `gh api` on a pull's merge endpoint and gh aliases)
+   290	  it runs `.claude/scripts/e2e.sh` (the full black-box CLI smoke),
+   291	  wrapped in `markgate run` so unchanged repos skip in ~0.1s. Failure
+   292	  exits 2 and blocks the merge. The same script is invokable manually
+   293	  via the `verify-e2e` skill. A timed-out PreToolUse hook lets the
+   294	  call through in Codex (documented) and in Claude Code (non-blocking
+   295	  error), so the hook never relies on the client timeout: both configs
+   296	  set it to 600s and the hook kills its run at 300s
+   297	  (`MARKGATE_E2E_BUDGET_SEC`; a full run takes ~25s) and refuses. A
+   298	  cancelled hook takes its run (its own process group) down with it.
+   299	  Residual: a hook that crashes or is killed by the client still
+   300	  fails open, which only skips this local smoke — CI runs the suite.
+   301	- `hooks/dogfood-hooks.test.sh` is the Claude + Codex payload matrix
+   302	  for the two dogfooding hooks above (which payloads reach `go run`,
+   303	  and from which directory). `guard-main-branch.test.sh` likewise runs
+   304	  every case under both payloads.
+   305	- `scripts/agent-parity.sh` checks the Claude / Codex wiring stays in
+   306	  step: the skills symlink, every `.claude/settings.json` hook script
+   307	  wired in `.codex/hooks.json` for the same event with a matcher that
+   308	  covers the Codex tool name, the same explicit timeout in both, and
+   309	  no un-mirrored `.claude/agents/`.
+   310	  CI's `harness` job runs it together with both hook test matrices.
+#!/bin/bash
+# PreToolUse hook: refuse mutating git commands on main.
+#
+# After a PR merges, local state can drift — the remote deleted the
+# feature branch, but the old branch is still checked out, or a
+# checkout to main slipped in unnoticed. Claude then commits to main
+# locally. The project's branch-protection rule rejects the push, so
+# the commit has to be unwound (cherry-pick to a new branch, reset
+# main). This hook catches the mistake at commit time.
+#
+# Blocks `git commit`, `git push`, `git merge`, `git rebase` when the
+# current branch is `main`. Exits 2 so Claude Code surfaces it as a
+# blocking error and Claude sees the diagnostic. Exits 0 silently on
+# non-git or off-main commands.
+#
+# Input (stdin): the tool-use JSON from Claude Code or Codex; we need
+# .tool_input.command.
+
+set -u
+input=$(cat)
+command=$(printf '%s' "$input" | jq -r '.tool_input.command // empty')
+
+# Matched anywhere in the command, not only at the start: these arrive
+# inside a compound far more often than alone
+# (`git add -A && git commit ...`), and a prefix-only match let exactly
+# that through once. The global-option run covers `git -C <dir> commit`
+# and `git -c k=v commit`, which is how the mistake reaches a repo the
+# shell is not sitting in -- the situation that caused it. Requiring a
+# word boundary after the verb keeps read-only lookalikes out
+# (`git merge-tree`), and anchoring the left side keeps `mygit commit`
+# and `git log --grep commit` out.
+# Heredoc bodies are data, not commands: the outer shell never executes
+# them, so a script that merely CONTAINS `git commit` -- e2e.sh seeds
+# sandbox repos and has eight of them -- must not be mistaken for one
+# that runs it. Excised before matching, keeping the line that opens the
+# heredoc since it can carry a real command before the `<<`.
+#
+# Quoted strings deliberately get no such treatment: `bash -c "git
+# commit -m x"` is a real commit, so stripping quoted regions would turn
+# a block into a miss. The asymmetry is the point -- a heredoc body
+# cannot be a command, a quoted string can.
+strip_heredocs() {
+  awk '
+    inbody {
+      body = $0
+      sub(/^[[:space:]]+/, "", body)
+      if (body == delim) { inbody = 0 }
+      next
+    }
+    {
+      print
+      line = $0
+      while (match(line, /<<-?[[:space:]]*("[^"]+"|'"'"'[^'"'"']+'"'"'|[A-Za-z_][A-Za-z0-9_]*)/)) {
+        d = substr(line, RSTART, RLENGTH)
+        sub(/^<<-?[[:space:]]*/, "", d)
+        gsub(/["'"'"']/, "", d)
+        delim = d
+        inbody = 1
+        line = substr(line, RSTART + RLENGTH)
+      }
+    }
+  '
+}
+
+# Matched anywhere in the command, not only at the start: these arrive
+# inside a compound far more often than alone
+# (`git add -A && git commit ...`), and a prefix-only match let exactly
+# that through once. The global-option run covers `git -C <dir> commit`
+# and `git -c k=v commit`, which is how the mistake reaches a repo the
+# shell is not sitting in -- the situation that caused it. Requiring a
+# word boundary after the verb keeps read-only lookalikes out
+# (`git merge-tree`), and anchoring the left side keeps `mygit commit`
+# and `git log --grep commit` out.
+git_write_verb='(^|[^[:alnum:]_./-])git(( +-[cC] +[^ ]+)|( +--[a-z][a-z-]*(=[^ ]+)?)|( +-[a-zA-Z]))* +(commit|push|merge|rebase)([[:space:]]|$)'
+if ! printf '%s' "$command" | strip_heredocs | grep -Eq "$git_write_verb"; then
+  exit 0
+fi
+
+# Claude Code exports CLAUDE_PROJECT_DIR; Codex does not, so fall back to
+# the repo holding the session's cwd (both clients send .cwd).
+project_dir=${CLAUDE_PROJECT_DIR:-}
+if [ -z "$project_dir" ]; then
+  cwd=$(printf '%s' "$input" | jq -r '.cwd // empty')
+  project_dir=$(git -C "${cwd:-.}" rev-parse --show-toplevel 2>/dev/null || echo .)
+fi
+cd "$project_dir" || exit 0
+
+branch=$(git branch --show-current 2>/dev/null || echo "")
+if [ "$branch" = "main" ]; then
+  printf '[markgate hook] Refusing `%s` on main.\n' "$command" >&2
+
+exec
+/bin/zsh -lc "git diff origin/main...HEAD -- .claude/hooks/dogfood-hooks.test.sh .claude/scripts/agent-parity.sh; tail -106 .claude/hooks/guard-main-branch.test.sh; nl -ba .claude/hooks/lib/command-scan.sh | tail -69; git show origin/main:.claude/hooks/e2e-pre-merge.sh | grep -E 'grep|gh '; which jq; git branch --show-current" in /Users/goto/pc/github/markgate-guard-fix
+ succeeded in 0ms:
+diff --git a/.claude/hooks/dogfood-hooks.test.sh b/.claude/hooks/dogfood-hooks.test.sh
+index 82b068f..914725e 100755
+--- a/.claude/hooks/dogfood-hooks.test.sh
++++ b/.claude/hooks/dogfood-hooks.test.sh
+@@ -23,6 +23,13 @@ git -C "$REPO" init -q -b feat
+ cat > "$SANDBOX/bin/go" <<'STUB'
+ #!/bin/sh
+ pwd -P > "$GO_CWD_FILE"
++if [ -n "${GO_STUB_SLEEP:-}" ]; then
++  # A run that outlives the hook's budget; its pid shows whether the
++  # watchdog stopped it (and its process group) or left it running.
++  sleep "$GO_STUB_SLEEP" &
++  echo $! > "$GO_CHILD_PID_FILE"
++  wait
++fi
+ exit 1
+ STUB
+ chmod +x "$SANDBOX/bin/go"
+@@ -84,11 +91,86 @@ run_case "indented header, tab after colon" go-vet-on-edit.sh ran "$(codex_patch
+ run_case "non-.go patch" go-vet-on-edit.sh skip "$(codex_patch "${P}*** Update File: README.md"$'\n@@\n-a.go\n+b.go\n'"$E")" codex
+ 
+ echo "=== e2e-pre-merge.sh ==="
++# Same class as guard-main-branch.sh (#80, #100): `gh pr merge` anywhere
++# in the command, in any spelling the shell runs, reaches the gate.
++# The verb is assembled so this file does not trip the hook it tests.
++M="mer""ge"
++NL=$'\n'
++MERGES=(
++  "gh pr $M 5 --squash"
++  "cd sub && gh pr $M 5"
++  "git push && gh pr $M 5 --squash --delete-branch"
++  "true; gh pr $M"
++  "gh${TAB:=$'\t'}pr${TAB}$M 5"
++  "gh \\${NL}  pr $M 5"
++  "gh -R o/r pr $M 5"
++  "gh pr -R o/r $M 5"
++  "gh pr --repo=o/r $M 5"
++  "gh pr --repo 'o/r' $M 5"
++  "gh -R \$(git remote get-url origin) pr $M 5"
++  "gh pr --repo \$(x) $M 5"
++  "gh -R \$(a \$(b \$(c))) pr $M 5"
++  "/opt/homebrew/bin/gh pr $M 5"
++  "GH_TOKEN=x gh pr $M 5"
++  "env GH_REPO=o/r gh pr $M 5"
++  "\"gh\" pr \"$M\" 5"
++  "bash -c 'gh pr $M 5'"
++  "x=\$(gh pr $M 5)"
++  "grep -q . <<< \"\$x\"${NL}gh pr $M 5"
++  "echo \$((1<<2))${NL}gh pr $M 5"
++  "\$GH pr $M 5"
++  "gh api -X PUT repos/o/r/pulls/5/$M"
++  "gh api graphql -f query='mutation { ${M}PullRequest(input: {}) { clientMutationId } }'"
++)
++SKIPS=(
++  "gh pr view 5"
++  "gh pr list --search $M"
++  "cat > notes.md <<'EOF'${NL}gh pr $M 5${NL}EOF"
++  "git $M main"
++  "mygh pr $M 5"
++)
+ for client in claude codex; do
+-  run_case "gh pr merge" e2e-pre-merge.sh ran  "$(bash_cmd 'gh pr merge 5 --squash')" "$client"
+-  run_case "gh pr view"  e2e-pre-merge.sh skip "$(bash_cmd 'gh pr view 5')"          "$client"
++  for c in "${MERGES[@]}"; do run_case "runs: ${c//$NL/\\n}" e2e-pre-merge.sh ran  "$(bash_cmd "$c")" "$client"; done
++  for c in "${SKIPS[@]}";  do run_case "skips: ${c//$NL/\\n}" e2e-pre-merge.sh skip "$(bash_cmd "$c")" "$client"; done
+ done
+ 
++echo "=== e2e-pre-merge.sh: a run past its budget refuses, never hangs ==="
++# A client that times the hook out lets the merge through, so the hook
++# must give up first, refuse, and leave nothing running.
++export GO_CHILD_PID_FILE="$SANDBOX/go-child"
++for client in claude codex; do
++  rm -f "$GO_CHILD_PID_FILE"
++  start=$(date +%s)
++  if [ "$client" = claude ]; then
++    bash_cmd "gh pr $M 5" | GO_STUB_SLEEP=60 MARKGATE_E2E_BUDGET_SEC=2 CLAUDE_PROJECT_DIR="$REPO" \
++      bash "$HOOKS/e2e-pre-merge.sh" >/dev/null 2>&1
++  else
++    (cd / && bash_cmd "gh pr $M 5" | GO_STUB_SLEEP=60 MARKGATE_E2E_BUDGET_SEC=2 \
++      env -u CLAUDE_PROJECT_DIR AGENT_CLIENT=codex bash "$HOOKS/e2e-pre-merge.sh" >/dev/null 2>&1)
++  fi
++  rc=$?
++  took=$(( $(date +%s) - start ))
++  child=$(cat "$GO_CHILD_PID_FILE" 2>/dev/null)
++  alive=no
++  [ -n "$child" ] && kill -0 "$child" 2>/dev/null && { alive=yes; kill "$child"; }
++  record "$client: over budget -> exit 2 within 10s, run stopped" "2 fast no" \
++    "$rc $([ "$took" -le 10 ] && echo fast || echo "slow(${took}s)") $alive"
++done
++
++# A client that cancels the hook must not leave the run behind, since it
++# sits in its own process group.
++rm -f "$GO_CHILD_PID_FILE"
++bash_cmd "gh pr $M 5" | GO_STUB_SLEEP=60 CLAUDE_PROJECT_DIR="$REPO" bash "$HOOKS/e2e-pre-merge.sh" >/dev/null 2>&1 &
++hook=$!
++for _ in 1 2 3 4 5 6 7 8 9 10; do [ -s "$GO_CHILD_PID_FILE" ] && break; sleep 0.5; done
++kill -TERM "$hook" 2>/dev/null
++wait "$hook" 2>/dev/null
++sleep 0.5
++child=$(cat "$GO_CHILD_PID_FILE" 2>/dev/null)
++alive=no
++[ -n "$child" ] && kill -0 "$child" 2>/dev/null && { alive=yes; kill "$child"; }
++record "cancelled hook stops its run" "started no" "$([ -n "$child" ] && echo started || echo never-started) $alive"
++
+ echo
+ echo "PASS: $PASS"
+ echo "FAIL: $FAIL"
+diff --git a/.claude/scripts/agent-parity.sh b/.claude/scripts/agent-parity.sh
+index 9c50860..d60e67d 100755
+--- a/.claude/scripts/agent-parity.sh
++++ b/.claude/scripts/agent-parity.sh
+@@ -91,6 +91,22 @@ while IFS=$'\t' read -r event _ script; do
+   printf '%s\n' "$claude_pairs" | awk -F'\t' -v e="$event" -v s="$script" '$1==e && $3==s {f=1} END {exit !f}' ||
+     fail "$event $script is wired for Codex but not in .claude/settings.json"
+ done <<< "$codex_pairs"
++# A timed-out PreToolUse hook lets the call through in both clients, so
++# a slow gate's budget (e2e-pre-merge.sh kills its run well inside it)
++# only holds if both clients give the hook the same, explicit timeout.
++timeouts='.hooks | to_entries[] | .value[] | .hooks[]
++  | "\(.command | capture("(?<p>\\.claude/hooks/[^\" ]+)").p)\t\(.timeout // "default")"'
++if [ "$(jq -r "$timeouts" .claude/settings.json | sort)" = "$(jq -r "$timeouts" .codex/hooks.json | sort)" ]; then
++  pass "hook timeouts match across clients"
++else
++  fail "hook timeouts differ between .claude/settings.json and .codex/hooks.json"
++fi
++if jq -r "$timeouts" .claude/settings.json | grep -qx '.claude/hooks/e2e-pre-merge.sh	600'; then
++  pass "e2e-pre-merge.sh has an explicit 600s timeout"
++else
++  fail "e2e-pre-merge.sh needs an explicit \"timeout\": 600 (its run budget is sized against it)"
++fi
++
+ if jq -e '[.hooks[][].hooks[].command | test("AGENT_CLIENT=codex")] | all' .codex/hooks.json >/dev/null; then
+   pass "every Codex hook runs with AGENT_CLIENT=codex"
+ else
+  "on the heredoc opener line|GIT VERB -F - <<'EOF'${NL}msg${NL}EOF"
+  "after the opener on its line|cat > f <<EOF && GIT VERB${NL}hi${NL}EOF"
+  "unterminated heredoc|cat > f <<EOF${NL}hi${NL}GIT VERB"
+  "heredoc fed to bash|bash <<'EOF'${NL}GIT VERB${NL}EOF"
+  "heredoc piped to sh|cat <<'EOF' | sh${NL}GIT VERB${NL}EOF"
+  "heredoc written then run|cat > /tmp/x.sh <<'EOF'${NL}GIT VERB${NL}EOF${NL}bash /tmp/x.sh"
+  "heredoc written then ./run|cat > x.sh <<'EOF'${NL}GIT VERB${NL}EOF${NL}chmod +x x.sh && ./x.sh"
+  "heredoc written then make|cat > Makefile <<'EOF'${NL}x:${NL}${TAB}GIT VERB${NL}EOF${NL}make x"
+  "heredoc written then npm run|cat > package.json <<'EOF'${NL}{\"scripts\":{\"x\":\"GIT VERB\"}}${NL}EOF${NL}npm run x"
+  "heredoc to python|python3 <<'EOF'${NL}import os; os.system('GIT VERB')${NL}EOF"
+  "heredoc inside \$( ) piped to sh|echo \"\$(cat <<'EOF'${NL}GIT VERB${NL}EOF${NL})\" | sh"
+)
+
+git -C "$REPO" checkout -q main
+echo "=== on main: every spelling, context and verb must be refused ==="
+# Every spelling in a few contexts that change how the line is cut up
+# (rotating the verb), then every context with every verb. The full
+# spelling x context product adds ~70s and found nothing these miss.
+FORM_CONTEXTS=("alone|GIT VERB -m x" "after &&|git add -A && GIT VERB"
+  "inside bash -c|bash -c \"GIT VERB\"" "after a here-string|grep -q . <<< \"\$x\"${NL}GIT VERB")
+i=0
+for ctx in "${FORM_CONTEXTS[@]}"; do
+  for form in "${GIT_FORMS[@]}"; do
+    v=${VERBS[$((i % ${#VERBS[@]}))]}; i=$((i+1))
+    check "${ctx%%|*} / ${form%%|*} / $v" 2 "$(expand "${ctx#*|}" "${form#*|}" "$v")"
+  done
+done
+for v in "${VERBS[@]}"; do
+  for ctx in "${CONTEXTS[@]}"; do
+    check "${ctx%%|*} / $v" 2 "$(expand "${ctx#*|}" git "$v")"
+  done
+done
+
+echo "=== on main: the verb or the program only known at run time must be refused ==="
+check "git \$V"                  2 "V=$V; git \$V -m x"
+check "git \"\$V\""              2 "git \"\$V\" -m x"
+check "git \${V}"                2 "git \${V}"
+check "git \$(echo verb)"        2 "git \$(echo $V)"
+check "brace expansion"          2 "git {$V,}"
+check "glob"                     2 "git c?mmit"
+check "\$GIT verb"               2 "GIT=git; \$GIT $V"
+check "\"\$(command -v git)\" verb" 2 "\"\$(command -v git)\" $V -m x"
+check "ANSI-C quoted program"    2 "\$'git' $V"
+check "ANSI-C escaped program"   2 "\$'\\x67it' $V"
+check "inline alias -c"          2 "git -c alias.c=$V c -m x"
+check "inline alias --config-env" 2 "git --config-env alias.c=X c"
+check "inline alias env"         2 "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.c GIT_CONFIG_VALUE_0=$V git c"
+git -C "$REPO" config alias.ci "$V -v"
+git -C "$REPO" config alias.sh '!echo'
+git -C "$REPO" config alias.st status
+git -C "$REPO" config alias.c2 ci
+git -C "$REPO" config alias.wip "-c commit.gpgsign=false $V"
+check "repo alias for a verb"    2 "git ci -m x"
+check "repo alias, compound"     2 "git add -A && git -C /repo ci"
+check "repo shell alias (!)"     2 "git sh"
+check "alias of an alias"        2 "git c2"
+check "alias starting with an option" 2 "git wip"
+
+echo "=== on main: non-writes must be allowed ==="
+check "repo alias for a read"    0 "git st"
+check "writing a script that contains one (the #81 false positive)" 0 \
+  "$(printf 'cat > e2e.sh <<%sEOF%s\nnew_repo() {\n  git init -q\n  git add . && git %s -qm init\n}\nEOF' "'" "'" "$V")"
+for v in "${VERBS[@]}"; do
+  check "heredoc body, quoted delimiter / $v"   0 "cat > f <<'EOF'${NL}git $v -m x${NL}EOF"
+  check "heredoc body, double-quoted / $v"      0 "cat > f <<\"SH\"${NL}git $v${NL}SH"
+  check "heredoc body, bare / $v"               0 "cat > f <<SH${NL}git $v${NL}SH"
+  check "heredoc body, backslash delim / $v"    0 "cat > f <<\\SH${NL}git $v${NL}SH"
+  check "heredoc body, <<- form / $v"           0 "cat > f <<-SH${NL}${TAB}git $v${NL}${TAB}SH"
+  check "heredoc body, tee / $v"                0 "mkdir -p d && tee d/f >/dev/null <<'EOF'${NL}git $v${NL}EOF"
+  check "PR body in \$(cat <<EOF) / $v"         0 "gh pr create --title t --body \"\$(cat <<'EOF'${NL}Run git $v first.${NL}EOF${NL})\""
+  check "heredoc after <<< on the same line / $v" 0 "grep -q . <<< \"\$x\" && cat > f <<'EOF'${NL}git $v${NL}EOF"
+done
+for t in "Open source docs" "tests expect a clean tree" "bash completion" "node script"; do
+  check "issue title \"$t\" with a heredoc body" 0 \
+    "gh issue create --title \"$t\" --body-file - <<'EOF'${NL}steps: git $V -m x${NL}EOF"
+done
+check "trailing backslash in a quoted body, then a real run (bash does not join there)" 2 \
+  "cat > a.sh <<'EOF'${NL}echo a \\${NL}EOF${NL}git $V -m x${NL}cat > b <<'EOF'${NL}y${NL}EOF"
+check "trailing backslash in a quoted body, nothing else" 0 \
+  "cat > a.sh <<'EOF'${NL}echo a \\${NL}git $V${NL}EOF"
+check "two heredocs in one command"      0 "$(printf 'cat > a <<%sA%s\ngit %s x\nA\ncat > b <<%sB%s\ngit push\nB' "'" "'" "$V" "'" "'")"
+check "two heredocs on one line"         0 "cat <<A > a; cat <<B > b${NL}git $V${NL}A${NL}git push${NL}B"
+check "here-string alone"                0 "grep -q . <<< \"\$x\""
+check "arithmetic shift alone"           0 "echo \$((1<<4))"
+check "git merge-tree (read-only)"       0 "git merge-tree a b"
+check "git commit-graph (read-only)"     0 "git $V-graph verify"
+check "git log --grep"                   0 "git log --grep $V"
+check "git --no-pager log --grep"        0 "git --no-pager log --grep $V"
+check "git -C dir log"                   0 "git -C \"my dir\" log -1"
+check "git log with an expansion arg"    0 "git log \"\$range\""
+check "git status, tab separated"        0 "git${TAB}status"
+check "not git at all"                   0 "mygit $V; git-foo $V; echo done"
+check "a verb in plain text"             0 "echo 'run the tests before you push'"
+
+echo "=== on a feature branch: everything allowed ==="
+git -C "$REPO" checkout -q feat
+for ctx in "${CONTEXTS[@]}"; do
+  check "${ctx%%|*}" 0 "$(expand "${ctx#*|}" git "$V")"
+done
+check "repo alias"      0 "git ci -m x"
+check "\$GIT verb"      0 "\$GIT $V"
+
+echo
+echo "PASS: $PASS"
+echo "FAIL: $FAIL"
+exit "$FAIL"
+   105	        i++
+   106	      }
+   107	    }
+   108	    # A line ending in an odd number of backslashes continues on the next
+   109	    # one -- except inside a heredoc whose delimiter was quoted, where
+   110	    # bash keeps the backslash and the line break as data.
+   111	    {
+   112	      if (held != "") { $0 = held $0; held = "" }
+   113	      odd = (match($0, /\\+$/) && RLENGTH % 2 == 1)
+   114	      if (odd && !(inbody && dquoted[cur])) { held = substr($0, 1, length($0) - 1); next }
+   115	      line[++nl] = $0
+   116	      if (cur <= nd && nd > 0 && inbody) {
+   117	        body[nl] = 1
+   118	        t = $0; sub(/^[[:space:]]+/, "", t); sub(/[[:space:]]+$/, "", t)
+   119	        if (t == delim[cur]) {
+   120	          cur++
+   121	          if (cur > nd) { inbody = 0; nd = 0 }
+   122	        }
+   123	        next
+   124	      }
+   125	      scan($0)
+   126	      if (nd > 0) { inbody = 1; cur = 1 }
+   127	    }
+   128	    END {
+   129	      if (held != "") { line[++nl] = held; body[nl] = inbody }
+   130	      keep = inbody   # an unterminated heredoc: strip nothing
+   131	      if (!keep) {
+   132	        for (i = 1; i <= nl; i++) {
+   133	          if (body[i]) continue
+   134	          # In command position only, so a PR or issue title that says
+   135	          # "bash" or "script" does not count. Wrappers (env, xargs,
+   136	          # sudo, ...) run whatever follows them, so they count too.
+   137	          if (line[i] ~ /(^|[;&|(`{!])[[:space:]]*([A-Za-z_][A-Za-z0-9_]*=[^[:space:]]*[[:space:]]+)*(sh|bash|zsh|dash|ksh|mksh|fish|csh|tcsh|eval|source|exec|command|builtin|env|time|nice|nohup|timeout|xargs|parallel|find|watch|ssh|python[0-9.]*|node|deno|bun|npm|npx|pnpm|yarn|perl|ruby|php|awk|gawk|mawk|sed|make|gmake|just|task|go|cargo|rake|gradle|mvn|osascript|expect|script|su|sudo|doas|docker|podman|kubectl|git)([^[:alnum:]_.-]|$)/) keep = 1
+   138	          if (line[i] ~ /(^|[;&|(`{!])[[:space:]]*([A-Za-z_][A-Za-z0-9_]*=[^[:space:]]*[[:space:]]+)*[^[:space:];&|()<>]*\//) keep = 1
+   139	          if (line[i] ~ /(^|[;&|(`{!])[[:space:]]*\.[[:space:]]/) keep = 1
+   140	        }
+   141	      }
+   142	      for (i = 1; i <= nl; i++) if (keep || !body[i]) print line[i]
+   143	    }
+   144	  ')
+   145	  printf '%s\n' "$text"
+   146	  printf '%s\n' "$text" | tr -d "\"'\\\\"
+   147	}
+   148	
+   149	# cmd_match <ERE> -- true if the ERE matches any line of the views of the
+   150	# command on stdin. Case-insensitive: macOS resolves `GIT` to git.
+   151	cmd_match() {
+   152	  grep -iEq -- "$1"
+   153	}
+   154	
+   155	# Building blocks for the hooks' patterns. S = one blank; B = what may
+   156	# stand left of a program name (start, a blank, a separator, a quote,
+   157	# `$(`, a backtick, a brace); P_PREFIX = an optional directory, so
+   158	# `/usr/bin/git` counts; X = one shell word with its quoting intact.
+   159	CS_S='[[:space:]]'
+   160	CS_B='(^|[[:space:];&|()`{}!<>"'"'"'])'
+   161	CS_P_PREFIX='([^[:space:];&|()`<>"'"'"']*/)?'
+   162	CS_X='("([^"\\]|\\.)*"|'"'"'[^'"'"']*'"'"'|\\.|[$<]\(([^()]|\([^()]*\))*\)|[^[:space:];&|()<>"'"'"'\\])+'
+   163	# An option whose value holds a substitution X could not take apart
+   164	# (nested deeper than one level): the words after it are unknowable.
+   165	CS_OPAQUE_OPT='[[:space:]]+-[^[:space:]]*([[:space:]]+)?[^[:space:]]*([$<]\(|`)'
+   166	# End of a verb word: a blank, a separator, a quote, a backtick, or EOL.
+   167	CS_END='([[:space:];&|()<>`"'"'"']|$)'
+   168	# Command position: the start of a simple command, after any VAR=value
+   169	# prefixes and a few transparent wrappers.
+   170	CS_CMDPOS='(^|[;&|(`{!]|[[:space:]](command|builtin|exec|env|nohup|nice|time|sudo|doas|xargs))[[:space:]]*([A-Za-z_][A-Za-z0-9_]*=[^[:space:]]*[[:space:]]+)*'
+   171	# A command-position word holding an expansion (`$GIT`, `"$(which git)"`,
+   172	# `g$'i't`): the program it runs is unknowable here.
+   173	CS_DYN_PROG="${CS_CMDPOS}"'[^[:space:];&|<>]*[$`]'
+# PreToolUse hook: run the full E2E verification before `gh pr merge`.
+# Triggers on Bash invocations whose command starts with `gh pr merge`.
+  "gh pr merge"*) ;;
+/opt/homebrew/bin/jq
+fix/guard-parse-99-100
+
+exec
+/bin/zsh -lc 'uname; cat .codex/hooks.json; head -35 .agents/skills/audit-before-done/SKILL.md; git diff --check origin/main...HEAD; bash .claude/scripts/agent-parity.sh; go test ./... && make lint' in /Users/goto/pc/github/markgate-guard-fix
+ exited 1 in 83ms:
+Darwin
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "AGENT_CLIENT=codex exec \"$(git rev-parse --show-toplevel)/.claude/hooks/guard-main-branch.sh\""
+          },
+          {
+            "type": "command",
+            "command": "AGENT_CLIENT=codex exec \"$(git rev-parse --show-toplevel)/.claude/hooks/e2e-pre-merge.sh\"",
+            "timeout": 600
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "apply_patch|Edit|Write",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "AGENT_CLIENT=codex exec \"$(git rev-parse --show-toplevel)/.claude/hooks/go-vet-on-edit.sh\""
+          }
+        ]
+      }
+    ]
+  }
+}
+---
+name: audit-before-done
+description: Pre-push / pre-done-declaration discipline for markgate. Covers implementation anti-patterns (no churn, no silent deletion), a widened proactive audit (grep every introduced name, check --help output, smoke the built binary, mutation-test every check you add, run make lint — go vet is not enough), why a self-audit is not a review, and the post-merge manual smoke pattern. Use whenever you're about to say "done", mark a task complete, push a branch, create a PR, or ask for merge. Companion to `iterate-design`, which covers the pre-code design phase.
+---
+
+# audit-before-done
+
+The discipline you apply **between writing code and declaring it
+finished**. The goal is to catch the things the user would otherwise
+find — stale help text, missed edge-case tests, CI lint failures
+that your local `go vet` didn't catch, smoke bugs in `main.go`
+wiring that unit tests miss.
+
+Invoke this whenever you're tempted to say any of:
+
+- "done"
+- "no gaps"
+- "ready to commit"
+- "pushing now"
+- "ready for review"
+- "complete"
+
+And also right before `git push`, `gh pr create`, or moving a todo
+to `completed` on non-trivial work.
+
+## Phase 3 — implementation discipline
+
+- Use `TodoWrite` (Codex: `update_plan`) to break the work into
+  verifiable steps.
+- Keep diffs minimal — no drive-by refactors, no hypothetical
+  configurability, no "just in case" validation.
+- **Check your branch before every `git commit` / `git push`.**
+  Run `git branch --show-current`. If it says `main`, stop — create
+  or switch to a feature branch first. The `guard-main-branch.sh`
+  PreToolUse hook blocks `git commit`/`push`/`merge`/`rebase` on
+=== instructions ===
+  PASS  AGENTS.md, with CLAUDE.md as an @AGENTS.md shim
+=== skills ===
+  PASS  .claude/skills -> ../.agents/skills
+  PASS  skill audit-before-done
+  PASS  skill iterate-design
+  PASS  skill verify-e2e
+=== agents ===
+  PASS  no custom agents to mirror
+=== hooks ===
+  PASS  PreToolUse .claude/hooks/guard-main-branch.sh
+  PASS  PreToolUse .claude/hooks/e2e-pre-merge.sh
+  PASS  PostToolUse .claude/hooks/go-vet-on-edit.sh
+  PASS  hook timeouts match across clients
+  PASS  e2e-pre-merge.sh has an explicit 600s timeout
+  PASS  every Codex hook runs with AGENT_CLIENT=codex
+
+FAIL: 0
+go: creating work dir: mkdir /var/folders/p9/wnb69gqj1zx53v1hd6gxbqph0000gn/T/go-build539422528: operation not permitted
+
+exec
+/bin/zsh -lc "bash -c '. .claude/hooks/lib/command-scan.sh; printf \"%s\\n\" \"cat <<EOF\" \"\\"'$(date)" EOF | cmd_views; printf "%s'"\\n\" \"git status && cat <<EOF\" \"example\" EOF | cmd_views'; head -40 .claude/hooks/guard-main-branch.test.sh; git worktree list; git status --short" in /Users/goto/pc/github/markgate-guard-fix
+ succeeded in 0ms:
+cat <<EOF
+cat <<EOF
+git status && cat <<EOF
+example
+EOF
+git status && cat <<EOF
+example
+EOF
+#!/usr/bin/env bash
+# Test matrix for guard-main-branch.sh.
+#
+# The hook has failed in both directions: it missed `git add -A && git
+# commit` (a prefix-only match, #80), it blocked writing a file that
+# merely contained a git command (a heredoc body, #81), and it missed
+# tabs, spaced option values and `<<` that was not a heredoc (#99). Both
+# directions are silent -- a miss lets a commit onto main, a false
+# positive trains the reader to route around the guard -- so the matrix
+# asserts BOTH directions, and asserts them per CLASS of input (every
+# separator, wrapper, quoting and heredoc shape crossed with the verbs)
+# rather than per input that last went wrong.
+#
+# Usage: bash .claude/hooks/guard-main-branch.test.sh
+# Exit code = number of failures.
+
+set -u
+HOOK="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/guard-main-branch.sh"
+SANDBOX=$(mktemp -d)
+trap 'rm -rf "$SANDBOX"' EXIT
+
+REPO="$SANDBOX/repo"
+mkdir -p "$REPO"
+git -C "$REPO" init -q -b main
+git -C "$REPO" config user.email t@e
+git -C "$REPO" config user.name T
+: > "$REPO/seed"
+git -C "$REPO" add -A
+git -C "$REPO" -c commit.gpgsign=false commit -qm init
+git -C "$REPO" branch -q feat
+mkdir -p "$REPO/sub"
+
+PASS=0
+FAIL=0
+
+# The verbs are assembled rather than written, so this file does not
+# trip the very hook it tests when an agent writes it from main.
+V="com""mit"
+VERBS=("com""mit" "pu""sh" "mer""ge" "re""base" "cherry""-pick" "re""vert" "a""m")
+
+/Users/goto/pc/github/markgate            54885bb [main]
+/Users/goto/pc/github/markgate-guard-fix  61577e5 [fix/guard-parse-99-100]
+?? .codex-review.txt
+
+codex
+両クライアントで共有する正規化処理に実行対象の見落としが残り、読み取り専用操作の誤拒否も発生します。agent-parity は成功しましたが、読み取り専用環境のため Go テストと lint、フックの統合テストは未確認です。
+
+Full review comments:
+
+- [P1] 非引用 heredoc 内のコマンド置換を検査対象に残す — /Users/goto/pc/github/markgate-guard-fix/.claude/hooks/lib/command-scan.sh:116-123
+  マージ前に必須。区切り文字を引用していない heredoc では、本文を `cat` に渡す場合でも、シェルが本文中のコマンド置換を実行します。現在は `dquoted` を行継続の判定にしか使わず、本文を一律に除去するため、両クライアントで実行される処理が両方のフックの検査対象から消えます。引用の有無に応じて、実行され得る置換を検査対象に残してください。[AGENTS.md:254-262](AGENTS.md#L254-L262)
+
+- [P1] heredoc の実行判定にも引用符除去後の表現を使う — /Users/goto/pc/github/markgate-guard-fix/.claude/hooks/lib/command-scan.sh:137-142
+  マージ前に必須。本文を保持するかの判定は引用符やバックスラッシュを除去する前の `line[i]` だけを見ています。そのため、シェル自身のプログラム名が引用されている場合、実際にはそのシェルが本文を実行するのに、本文を除去してから正規化することになります。両フックで、実行主体の判定にも正規化した表現を使ってください。[AGENTS.md:258-262](AGENTS.md#L258-L262)
+
+- [P1] gh の動的なサブコマンドも保守的に判定する — /Users/goto/pc/github/markgate-guard-fix/.claude/hooks/e2e-pre-merge.sh:52-56
+  マージ前に必須。Git 側には実行時に決まるサブコマンドを拒否するパターンがありますが、gh 側は `pr` と `merge` のリテラル、または一部のコマンド置換に依存しています。シェル変数からサブコマンド名を渡す通常のスクリプトでは、実際の処理が PR のマージでも E2E が起動しません。プログラム名だけでなくサブコマンド位置の展開にも共通の判定方針を適用してください。[AGENTS.md:263-265](AGENTS.md#L263-L265)
+
+- [P2] Git エイリアスの探索を固定の5段で打ち切らない — /Users/goto/pc/github/markgate-guard-fix/.claude/hooks/guard-main-branch.sh:84-90
+  マージ前に必須。Git が解決できるエイリアスの連鎖でも、6 段以上になると最初の名前が `verbs` に追加されません。途中で循環を検出するか、探索上限に達した未解決のエイリアスを保守的に扱い、長い連鎖でも判定が反転しないようにしてください。[AGENTS.md:265-266](AGENTS.md#L265-L266)
+
+- [P2] Git エイリアス展開で引用されたオプション値を一語として扱う — /Users/goto/pc/github/markgate-guard-fix/.claude/hooks/guard-main-branch.sh:71-77
+  マージ前に必須。`target()` は空白だけで展開文字列を分割しますが、Git のエイリアスは引用された空白を含む引数を扱えます。例えば `-c` の設定値が引用された複数語なら、その途中の語をサブコマンドと誤認し、後続の書き込み動詞を見落とします。Git の引数分割に合わせるか、解析できない展開を保守的に扱ってください。[AGENTS.md:265-266](AGENTS.md#L265-L266)
+
+- [P2] 読み取り専用の Git オプション値を動的な動詞と誤認しない — /Users/goto/pc/github/markgate-guard-fix/.claude/hooks/guard-main-branch.sh:106-107
+  マージ前に必須。動的サブコマンドの正規表現は `git_opts` が空でも一致できるため、`git --git-dir="$dir" status` のようにオプション値だけが変数である読み取り専用操作まで main 上で拒否します。オプション部分を確定してからサブコマンド位置の展開を判定し、両クライアントの許可ケースに変数付きオプションを追加してください。[AGENTS.md:278-285](AGENTS.md#L278-L285)
+
+- [P2] E2E の時間超過時に TERM だけで監視を終了しない — /Users/goto/pc/github/markgate-guard-fix/.claude/hooks/e2e-pre-merge.sh:80-88
+  マージ前に必須。watchdog はプロセスグループに TERM を一度送るだけで終了します。対象が TERM を無視する場合や終了処理で停止した場合、親は `wait "$run"` に残り、600 秒のクライアント側タイムアウトに達してしまいます。短い猶予後の強制終了と、実行プロセスの終了を待たずに予算超過を確定できる仕組みを設け、TERM に応答しないスタブでも確認してください。[AGENTS.md:293-298](AGENTS.md#L293-L298)
+両クライアントで共有する正規化処理に実行対象の見落としが残り、読み取り専用操作の誤拒否も発生します。agent-parity は成功しましたが、読み取り専用環境のため Go テストと lint、フックの統合テストは未確認です。
+
+Full review comments:
+
+- [P1] 非引用 heredoc 内のコマンド置換を検査対象に残す — /Users/goto/pc/github/markgate-guard-fix/.claude/hooks/lib/command-scan.sh:116-123
+  マージ前に必須。区切り文字を引用していない heredoc では、本文を `cat` に渡す場合でも、シェルが本文中のコマンド置換を実行します。現在は `dquoted` を行継続の判定にしか使わず、本文を一律に除去するため、両クライアントで実行される処理が両方のフックの検査対象から消えます。引用の有無に応じて、実行され得る置換を検査対象に残してください。[AGENTS.md:254-262](AGENTS.md#L254-L262)
+
+- [P1] heredoc の実行判定にも引用符除去後の表現を使う — /Users/goto/pc/github/markgate-guard-fix/.claude/hooks/lib/command-scan.sh:137-142
+  マージ前に必須。本文を保持するかの判定は引用符やバックスラッシュを除去する前の `line[i]` だけを見ています。そのため、シェル自身のプログラム名が引用されている場合、実際にはそのシェルが本文を実行するのに、本文を除去してから正規化することになります。両フックで、実行主体の判定にも正規化した表現を使ってください。[AGENTS.md:258-262](AGENTS.md#L258-L262)
+
+- [P1] gh の動的なサブコマンドも保守的に判定する — /Users/goto/pc/github/markgate-guard-fix/.claude/hooks/e2e-pre-merge.sh:52-56
+  マージ前に必須。Git 側には実行時に決まるサブコマンドを拒否するパターンがありますが、gh 側は `pr` と `merge` のリテラル、または一部のコマンド置換に依存しています。シェル変数からサブコマンド名を渡す通常のスクリプトでは、実際の処理が PR のマージでも E2E が起動しません。プログラム名だけでなくサブコマンド位置の展開にも共通の判定方針を適用してください。[AGENTS.md:263-265](AGENTS.md#L263-L265)
+
+- [P2] Git エイリアスの探索を固定の5段で打ち切らない — /Users/goto/pc/github/markgate-guard-fix/.claude/hooks/guard-main-branch.sh:84-90
+  マージ前に必須。Git が解決できるエイリアスの連鎖でも、6 段以上になると最初の名前が `verbs` に追加されません。途中で循環を検出するか、探索上限に達した未解決のエイリアスを保守的に扱い、長い連鎖でも判定が反転しないようにしてください。[AGENTS.md:265-266](AGENTS.md#L265-L266)
+
+- [P2] Git エイリアス展開で引用されたオプション値を一語として扱う — /Users/goto/pc/github/markgate-guard-fix/.claude/hooks/guard-main-branch.sh:71-77
+  マージ前に必須。`target()` は空白だけで展開文字列を分割しますが、Git のエイリアスは引用された空白を含む引数を扱えます。例えば `-c` の設定値が引用された複数語なら、その途中の語をサブコマンドと誤認し、後続の書き込み動詞を見落とします。Git の引数分割に合わせるか、解析できない展開を保守的に扱ってください。[AGENTS.md:265-266](AGENTS.md#L265-L266)
+
+- [P2] 読み取り専用の Git オプション値を動的な動詞と誤認しない — /Users/goto/pc/github/markgate-guard-fix/.claude/hooks/guard-main-branch.sh:106-107
+  マージ前に必須。動的サブコマンドの正規表現は `git_opts` が空でも一致できるため、`git --git-dir="$dir" status` のようにオプション値だけが変数である読み取り専用操作まで main 上で拒否します。オプション部分を確定してからサブコマンド位置の展開を判定し、両クライアントの許可ケースに変数付きオプションを追加してください。[AGENTS.md:278-285](AGENTS.md#L278-L285)
+
+- [P2] E2E の時間超過時に TERM だけで監視を終了しない — /Users/goto/pc/github/markgate-guard-fix/.claude/hooks/e2e-pre-merge.sh:80-88
+  マージ前に必須。watchdog はプロセスグループに TERM を一度送るだけで終了します。対象が TERM を無視する場合や終了処理で停止した場合、親は `wait "$run"` に残り、600 秒のクライアント側タイムアウトに達してしまいます。短い猶予後の強制終了と、実行プロセスの終了を待たずに予算超過を確定できる仕組みを設け、TERM に応答しないスタブでも確認してください。[AGENTS.md:293-298](AGENTS.md#L293-L298)

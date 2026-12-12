@@ -23,6 +23,7 @@ git -C "$REPO" init -q -b feat
 cat > "$SANDBOX/bin/go" <<'STUB'
 #!/bin/sh
 pwd -P > "$GO_CWD_FILE"
+[ -n "${GO_STUB_IGNORE_TERM:-}" ] && trap '' TERM
 if [ -n "${GO_STUB_SLEEP:-}" ]; then
   # A run that outlives the hook's budget; its pid shows whether the
   # watchdog stopped it (and its process group) or left it running.
@@ -110,6 +111,9 @@ MERGES=(
   "gh -R \$(git remote get-url origin) pr $M 5"
   "gh pr --repo \$(x) $M 5"
   "gh -R \$(a \$(b \$(c))) pr $M 5"
+  "gh \$sub $M 5"
+  "gh pr \$verb 5"
+  "gh -R o/r pr \"\$v\" 5"
   "/opt/homebrew/bin/gh pr $M 5"
   "GH_TOKEN=x gh pr $M 5"
   "env GH_REPO=o/r gh pr $M 5"
@@ -156,6 +160,19 @@ for client in claude codex; do
   record "$client: over budget -> exit 2 within 10s, run stopped" "2 fast no" \
     "$rc $([ "$took" -le 10 ] && echo fast || echo "slow(${took}s)") $alive"
 done
+
+# A run that ignores TERM must still be stopped inside the budget's grace.
+rm -f "$GO_CHILD_PID_FILE"
+start=$(date +%s)
+bash_cmd "gh pr $M 5" | GO_STUB_IGNORE_TERM=1 GO_STUB_SLEEP=60 MARKGATE_E2E_BUDGET_SEC=2 CLAUDE_PROJECT_DIR="$REPO" \
+  bash "$HOOKS/e2e-pre-merge.sh" >/dev/null 2>&1
+rc=$?
+took=$(( $(date +%s) - start ))
+child=$(cat "$GO_CHILD_PID_FILE" 2>/dev/null)
+alive=no
+[ -n "$child" ] && kill -0 "$child" 2>/dev/null && { alive=yes; kill -KILL "$child"; }
+record "TERM-ignoring run: exit 2 within 10s, run killed" "2 fast no" \
+  "$rc $([ "$took" -le 10 ] && echo fast || echo "slow(${took}s)") $alive"
 
 # A client that cancels the hook must not leave the run behind, since it
 # sits in its own process group.

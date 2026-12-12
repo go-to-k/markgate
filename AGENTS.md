@@ -270,6 +270,10 @@ message to a temp file first sidesteps all shell escaping.
   (`eval "$(… | base64 -d)"`), a script file already on disk, a shell
   alias or function from the user's profile, and git config pulled in
   through an environment variable (`GIT_CONFIG_GLOBAL=f`) all pass.
+  So does a heredoc-written file run by a program the executor list
+  does not name (`tsx x.ts`, a bare name found through `PATH=.`): the
+  list in `command-scan.sh` covers shells, wrappers and the common
+  interpreters and runners, and cannot be complete.
   They guard against a mistaken command, not a hostile one;
   branch protection is the enforcement.
 - `hooks/guard-main-branch.test.sh` is the matrix for the above. Run

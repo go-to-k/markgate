@@ -81,8 +81,18 @@ aliases=$(git config --get-regexp '^alias\.' 2>/dev/null | awk -v v="^(${verbs})
   END {
     for (i = 1; i <= n; i++) {
       e = ex[names[i]]; hit = 0
-      for (depth = 0; depth < 5; depth++) {
+      # Past 10 levels (or a cycle, which git rejects anyway) the
+      # alias counts as a verb rather than as unknown.
+      for (depth = 0; depth <= 10; depth++) {
+        if (depth == 10) { hit = 1; break }
         if (e ~ /^[ \t]*!/) { hit = 1; break }
+        # Quoted words cannot be split here like git splits them; count
+        # the alias if any word in it is a verb or another alias.
+        if (e ~ /["\047\\]/) {
+          q = e; gsub(/["\047\\]/, " ", q); m = split(q, qw, /[ \t]+/)
+          for (k = 1; k <= m; k++) if (qw[k] ~ v || (qw[k] in ex && qw[k] != names[i])) hit = 1
+          if (hit) break
+        }
         t = target(e)
         if (t ~ v) { hit = 1; break }
         if (!(t in ex)) break
@@ -99,20 +109,20 @@ git_prog="${CS_B}${CS_P_PREFIX}git"
 # Global options: the value-taking ones (git matches these names exactly,
 # no abbreviations; the value may be attached or separate), then any
 # boolean flag.
-git_opts="(${S}+(-[cC]${S}*${X}|--(git-dir|work-tree|namespace|config-env|super-prefix|attr-source)(=${X}|${S}+${X})|-[pPvh]|--[A-Za-z][A-Za-z0-9-]*(=${X})?))*"
+git_opts="(${S}+(-[cC]${S}*${X}|--(git-dir|work-tree|namespace|config-env|super-prefix|attr-source)(=${X}|${S}+${X})|-[pPvh]|--(exec-path|list-cmds)(=${X})?|--(no-pager|paginate|bare|no-replace-objects|no-lazy-fetch|literal-pathspecs|glob-pathspecs|noglob-pathspecs|icase-pathspecs|no-optional-locks|no-advice|html-path|man-path|info-path|version|help)))*"
 deny=(
   # git [opts] <verb>
   "${git_prog}${git_opts}${S}+(${verbs})${CS_END}"
   # git [opts] <subcommand only known at run time>: `git $V`, `git {commit,}`
-  "${git_prog}${git_opts}${S}+[^[:space:];&|()<>]*[\$\`{*?[]"
+  "${git_prog}${git_opts}${S}+([^-[:space:];&|()<>][^[:space:];&|()<>]*)?[\$\`{*?[]"
   # an option value holding a substitution too deep to take apart,
   # then a verb anywhere after it: `git -C $(dirname $(pwd)) commit`
-  "${git_prog}${git_opts}${CS_OPAQUE_OPT}.*${CS_B}(${verbs})${CS_END}"
+  "${git_prog}${git_opts}${CS_OPAQUE_OPT}[^;&|]*${CS_B}(${verbs})${CS_END}"
   # an alias defined inline for this one call
   "${git_prog}${git_opts}${S}+(-c${S}*|--config-env(=|${S}+))[\"']?alias\."
   "GIT_CONFIG_(PARAMETERS|KEY_[0-9]+)=.*alias\."
   # a program that is itself an expansion (`$GIT commit`), then a verb
-  "${CS_DYN_PROG}.*${CS_B}(${verbs})${CS_END}"
+  "${CS_DYN_PROG}[^;&|]*${CS_B}(${verbs})${CS_END}"
 )
 for re in "${deny[@]}"; do
   if printf '%s' "$views" | cmd_match "$re"; then

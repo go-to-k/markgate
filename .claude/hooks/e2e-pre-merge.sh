@@ -51,7 +51,9 @@ match=
 for re in \
   "${gh_prog}${gh_opts}${S}+${pr_merge}" \
   "${gh_prog}${gh_opts}${S}+api${CS_END}.*(pulls/[^[:space:]]*/merge|mergePullRequest)" \
-  "${CS_DYN_PROG}.*${CS_B}${pr_merge}" \
+  "${CS_DYN_PROG}[^;&|]*${CS_B}${pr_merge}" \
+  "${gh_prog}${gh_opts}${S}+([^-[:space:];&|()<>][^[:space:];&|()<>]*)?[\$\`]" \
+  "${gh_prog}${gh_opts}${S}+pr${gh_opts}${S}+([^-[:space:];&|()<>][^[:space:];&|()<>]*)?[\$\`]" \
   "${gh_prog}${S}+[^;&|]*([\$<]\(|\`)[^;&|]*${CS_B}merge${CS_END}" \
   ${gh_aliases:+"${gh_prog}${gh_opts}${S}+(${gh_aliases#|})${CS_END}"}; do
   if printf '%s' "$views" | cmd_match "$re"; then match=1; break; fi
@@ -75,12 +77,16 @@ go run ./cmd/markgate run hook-e2e-pre-merge -- \
   bash .claude/scripts/e2e.sh 1>&2 &
 run=$!
 set +m
-# The watchdog fires once, after the budget, and then exits; while it is
-# still alive the run finished in time. Its own sleep is killed with it.
+# The watchdog fires once, after the budget: TERM to the run's process
+# group, then KILL after a short grace so a run that ignores TERM still
+# ends; then it exits. While it is still alive the run finished in time.
 ( sleep "$budget" & s=$!
   trap 'kill "$s" 2>/dev/null; exit 0' TERM
   wait "$s"
-  kill -TERM -- "-$run" 2>/dev/null ) &
+  trap - TERM
+  kill -TERM -- "-$run" 2>/dev/null
+  sleep 3
+  kill -KILL -- "-$run" 2>/dev/null ) &
 watchdog=$!
 # The run is in its own process group, so a client that kills this hook
 # (a cancel) would leave it running unbounded; take it down too.

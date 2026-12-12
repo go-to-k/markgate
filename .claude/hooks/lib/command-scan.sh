@@ -45,6 +45,16 @@ cmd_views() {
     function pop() { if (sp > 0) sp-- }
     function isblank(ch) { return ch == " " || ch == "\t" }
     function ismeta(ch) { return ch == ";" || ch == "&" || ch == "|" || ch == "(" || ch == ")" || ch == "<" || ch == ">" }
+    # True if the line can execute a heredoc body or a file written from
+    # one. In command position only, so a PR or issue title that says
+    # "bash" or "script" does not count. Wrappers (env, xargs, sudo, ...)
+    # run whatever follows them, so they count too.
+    function keep_line(l) {
+      if (l ~ /(^|[;&|(`{!]|(^|[^[:alnum:]_.-])(if|then|else|elif|do|while|until|time)[[:space:]])[[:space:]]*([A-Za-z_][A-Za-z0-9_]*=[^[:space:]]*[[:space:]]+)*(sh|bash|zsh|dash|ksh|mksh|fish|csh|tcsh|eval|source|exec|command|builtin|env|time|nice|nohup|timeout|xargs|parallel|watch|ssh|python[0-9.]*|node|deno|bun|npm|npx|pnpm|yarn|perl|ruby|php|make|gmake|just|task|go|cargo|rake|gradle|mvn|osascript|expect|script|su|sudo|doas|docker|podman|kubectl)([^[:alnum:]_.-]|$)/) return 1
+      if (l ~ /(^|[;&|(`{!]|(^|[^[:alnum:]_.-])(if|then|else|elif|do|while|until|time)[[:space:]])[[:space:]]*([A-Za-z_][A-Za-z0-9_]*=[^[:space:]]*[[:space:]]+)*[^[:space:];&|()<>]*\//) return 1
+      if (l ~ /(^|[;&|(`{!]|(^|[^[:alnum:]_.-])(if|then|else|elif|do|while|until|time)[[:space:]])[[:space:]]*\.[[:space:]]/) return 1
+      return 0
+    }
     # Scans one non-body line, carrying quote / substitution state across
     # lines, and queues the delimiter of every heredoc opener on it.
     function scan(line,    i, n, c, two, three, j, d, q, prev) {
@@ -115,6 +125,9 @@ cmd_views() {
       line[++nl] = $0
       if (cur <= nd && nd > 0 && inbody) {
         body[nl] = 1
+        # Without a quoted delimiter the shell still expands $( ) and
+        # backticks inside the body, so those lines run.
+        if (!dquoted[cur] && ($0 ~ /\$\(/ || $0 ~ /`/)) live[nl] = 1
         t = $0; sub(/^[[:space:]]+/, "", t); sub(/[[:space:]]+$/, "", t)
         if (t == delim[cur]) {
           cur++
@@ -131,15 +144,14 @@ cmd_views() {
       if (!keep) {
         for (i = 1; i <= nl; i++) {
           if (body[i]) continue
-          # In command position only, so a PR or issue title that says
-          # "bash" or "script" does not count. Wrappers (env, xargs,
-          # sudo, ...) run whatever follows them, so they count too.
-          if (line[i] ~ /(^|[;&|(`{!])[[:space:]]*([A-Za-z_][A-Za-z0-9_]*=[^[:space:]]*[[:space:]]+)*(sh|bash|zsh|dash|ksh|mksh|fish|csh|tcsh|eval|source|exec|command|builtin|env|time|nice|nohup|timeout|xargs|parallel|find|watch|ssh|python[0-9.]*|node|deno|bun|npm|npx|pnpm|yarn|perl|ruby|php|awk|gawk|mawk|sed|make|gmake|just|task|go|cargo|rake|gradle|mvn|osascript|expect|script|su|sudo|doas|docker|podman|kubectl|git)([^[:alnum:]_.-]|$)/) keep = 1
-          if (line[i] ~ /(^|[;&|(`{!])[[:space:]]*([A-Za-z_][A-Za-z0-9_]*=[^[:space:]]*[[:space:]]+)*[^[:space:];&|()<>]*\//) keep = 1
-          if (line[i] ~ /(^|[;&|(`{!])[[:space:]]*\.[[:space:]]/) keep = 1
+          # Judge the line both as written and after quote removal, so
+          # a quoted program name (`"bash" <<EOF`) still counts.
+          u = line[i]; gsub(/["\047\\]/, "", u)
+          if (keep_line(u)) keep = 1
+          if (keep_line(line[i])) keep = 1
         }
       }
-      for (i = 1; i <= nl; i++) if (keep || !body[i]) print line[i]
+      for (i = 1; i <= nl; i++) if (keep || !body[i] || live[i]) print line[i]
     }
   ')
   printf '%s\n' "$text"
@@ -167,7 +179,7 @@ CS_OPAQUE_OPT='[[:space:]]+-[^[:space:]]*([[:space:]]+)?[^[:space:]]*([$<]\(|`)'
 CS_END='([[:space:];&|()<>`"'"'"']|$)'
 # Command position: the start of a simple command, after any VAR=value
 # prefixes and a few transparent wrappers.
-CS_CMDPOS='(^|[;&|(`{!]|[[:space:]](command|builtin|exec|env|nohup|nice|time|sudo|doas|xargs))[[:space:]]*([A-Za-z_][A-Za-z0-9_]*=[^[:space:]]*[[:space:]]+)*'
+CS_CMDPOS='(^|[;&|(`{!]|(^|[^[:alnum:]_.-])(if|then|else|elif|do|while|until|time)[[:space:]]|[[:space:]](command|builtin|exec|env|nohup|nice|sudo|doas|xargs))[[:space:]]*([A-Za-z_][A-Za-z0-9_]*=[^[:space:]]*[[:space:]]+)*'
 # A command-position word holding an expansion (`$GIT`, `"$(which git)"`,
 # `g$'i't`): the program it runs is unknowable here.
 CS_DYN_PROG="${CS_CMDPOS}"'[^[:space:];&|<>]*[$`]'
