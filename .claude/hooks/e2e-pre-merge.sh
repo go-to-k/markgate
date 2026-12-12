@@ -43,14 +43,21 @@ gh_prog="${CS_B}${CS_P_PREFIX}gh"
 # Flags gh accepts before or between `pr` and `merge`; only -R/--repo
 # takes a separate value there.
 gh_opts="(${S}+(-R${S}*${X}|--repo(=${X}|${S}+${X})|--?[A-Za-z][A-Za-z0-9-]*(=${X})?))*"
-pr_merge="pr${gh_opts}${S}+merge${CS_END}"
-# A gh alias whose expansion is `pr merge ...` or a shell command.
-gh_aliases=$(gh alias list 2>/dev/null | awk -F': ' '
-  $1 ~ /^[A-Za-z0-9_-]+$/ && ($2 ~ /^!/ || $2 ~ /(^|[[:space:]])pr[[:space:]]+(.*[[:space:]])?merge([[:space:]]|$)/) { printf "|%s", $1 }')
+# gh aliases: one that expands to a shell command, to `pr merge` or to
+# `api` counts as the merge itself; one that expands to `pr ...` stands
+# in for `pr` (`gh alias set p pr` then `gh p merge`). Dotted names are
+# escaped for the ERE.
+gh_alias_list=$(gh alias list 2>/dev/null)
+gh_aliases=$(printf '%s\n' "$gh_alias_list" | awk -F': ' '
+  $1 ~ /^[A-Za-z0-9._-]+$/ && ($2 ~ /^[[:space:]]*!/ || $2 ~ /(^|[[:space:]])pr[[:space:]]+(.*[[:space:]])?merge([[:space:]]|$)/ || $2 ~ /^[[:space:]]*api([[:space:]]|$)/) {
+    n = $1; gsub(/\./, "\\.", n); printf "|%s", n }')
+gh_pr_aliases=$(printf '%s\n' "$gh_alias_list" | awk -F': ' '
+  $1 ~ /^[A-Za-z0-9._-]+$/ && $2 ~ /^[[:space:]]*pr([[:space:]]|$)/ { n = $1; gsub(/\./, "\\.", n); printf "|%s", n }')
+pr_merge="(pr${gh_pr_aliases})${gh_opts}${S}+merge${CS_END}"
 match=
 for re in \
   "${gh_prog}${gh_opts}${S}+${pr_merge}" \
-  "${gh_prog}${gh_opts}${S}+api${CS_END}.*(pulls/[^[:space:]]*/merge|mergePullRequest)" \
+  "${gh_prog}${gh_opts}${S}+api${CS_END}.*(pulls/[^;&|]*/merge|mergePullRequest)" \
   "${CS_DYN_PROG}[^;&|]*${CS_B}${pr_merge}" \
   "${gh_prog}${gh_opts}${S}+([^-[:space:];&|()<>][^[:space:];&|()<>]*)?[\$\`]" \
   "${gh_prog}${gh_opts}${S}+pr${gh_opts}${S}+([^-[:space:];&|()<>][^[:space:];&|()<>]*)?[\$\`]" \
@@ -101,7 +108,11 @@ fired=$(mktemp -d "${TMPDIR:-/tmp}/markgate-e2e-wd.XXXXXX")
 watchdog=$!
 # The run is in its own process group, so a client that kills this hook
 # (a cancel) would leave it running unbounded; take it down too.
-trap 'kill -TERM -- "-$run" "$watchdog" 2>/dev/null; rm -rf "$fired"; exit 2' INT TERM HUP
+# TERM first, then KILL from a detached helper, since this hook may not
+# outlive the cancel long enough to wait out the grace itself.
+trap 'kill -TERM -- "-$run" "$watchdog" 2>/dev/null
+  ( sleep 3; kill -KILL -- "-$run" ) </dev/null >/dev/null 2>&1 &
+  rm -rf "$fired"; exit 2' INT TERM HUP
 wait "$run"
 rc=$?
 kill "$watchdog" 2>/dev/null

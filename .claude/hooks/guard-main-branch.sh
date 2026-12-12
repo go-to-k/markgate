@@ -64,10 +64,11 @@ verbs='commit|push|merge|rebase|cherry-pick|revert|am'
 # A git alias for one of them -- or for a shell command (`!...`), which
 # could be anything -- is the same verb under another name. The
 # expansion is followed through leading options (`-c k=v commit`) and
-# through other aliases, a few levels deep. Config variable names are
-# alphanumerics and `-` only, so a name is safe to splice into the ERE.
+# through other aliases, a few levels deep. Names compare case-
+# insensitively, as git does; a dotted name (`alias.a.b`) is escaped
+# for the ERE.
 aliases=$(git config --get-regexp '^alias\.' 2>/dev/null | awk -v v="^(${verbs})$" '
-  { name = substr($1, 7); $1 = ""; sub(/^[ \t]+/, ""); ex[name] = $0; names[++n] = name }
+  { name = tolower(substr($1, 7)); $1 = ""; sub(/^[ \t]+/, ""); ex[name] = $0; names[++n] = name }
   function target(e,    w, k, m) {
     m = split(e, w, /[ \t]+/)
     for (k = 1; k <= m; k++) {
@@ -90,15 +91,16 @@ aliases=$(git config --get-regexp '^alias\.' 2>/dev/null | awk -v v="^(${verbs})
         # the alias if any word in it is a verb or another alias.
         if (e ~ /["\047\\]/) {
           q = e; gsub(/["\047\\]/, "", q); m = split(q, qw, /[ \t]+/)
-          for (k = 1; k <= m; k++) if (qw[k] ~ v || (qw[k] in ex && qw[k] != names[i])) hit = 1
+          for (k = 1; k <= m; k++) if (qw[k] ~ v || (tolower(qw[k]) in ex && tolower(qw[k]) != names[i])) hit = 1
           if (hit) break
         }
         t = target(e)
         if (t ~ v) { hit = 1; break }
+        t = tolower(t)
         if (!(t in ex)) break
         e = ex[t]
       }
-      if (hit && names[i] ~ /^[A-Za-z0-9-]+$/) printf "|%s", names[i]
+      if (hit && names[i] ~ /^[A-Za-z0-9._-]+$/) { nm = names[i]; gsub(/\./, "\\.", nm); printf "|%s", nm }
     }
   }')
 verbs="${verbs}${aliases}"

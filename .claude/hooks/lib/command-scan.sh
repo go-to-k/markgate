@@ -77,6 +77,8 @@ cmd_views() {
       if (l ~ /(^|[;&|()`{!]|(^|[^[:alnum:]_.-])(if|then|else|elif|do|while|until|time|coproc)[[:space:]])[[:space:]]*([A-Za-z_][A-Za-z0-9_]*=[^[:space:]]*[[:space:]]+)*(sh|bash|zsh|dash|ksh|mksh|fish|csh|tcsh|eval|source|exec|command|builtin|env|time|nice|nohup|timeout|xargs|parallel|watch|ssh|python[0-9.]*|node|deno|bun|npm|npx|pnpm|yarn|perl|ruby|php|make|gmake|just|task|go|cargo|rake|gradle|mvn|osascript|expect|script|su|sudo|doas|docker|podman|kubectl)([^[:alnum:]_.-]|$)/) return 1
       if (l ~ /(^|[;&|()`{!]|(^|[^[:alnum:]_.-])(if|then|else|elif|do|while|until|time|coproc)[[:space:]])[[:space:]]*([A-Za-z_][A-Za-z0-9_]*=[^[:space:]]*[[:space:]]+)*[^[:space:];&|()<>]*\//) return 1
       if (l ~ /(^|[;&|()`{!]|(^|[^[:alnum:]_.-])(if|then|else|elif|do|while|until|time|coproc)[[:space:]])[[:space:]]*\.[[:space:]]/) return 1
+      # a program only known at run time (`"$SHELL" <<EOF`) may be a shell
+      if (l ~ /(^|[;&|()`{!]|(^|[^[:alnum:]_.-])(if|then|else|elif|do|while|until|time|coproc)[[:space:]])[[:space:]]*([A-Za-z_][A-Za-z0-9_]*=[^[:space:]]*[[:space:]]+)*["\047]?[$`]/) return 1
       return 0
     }
     # Scans one non-body line, carrying quote / substitution state across
@@ -118,8 +120,8 @@ cmd_views() {
         }
         if (three == "<<<") { i += 3; continue }
         if (two == "<<") {
-          j = i + 2
-          if (substr(line, j, 1) == "-") j++
+          j = i + 2; dash = 0
+          if (substr(line, j, 1) == "-") { j++; dash = 1 }
           while (j <= n && isblank(substr(line, j, 1))) j++
           d = ""; quoted = 0
           while (j <= n) {
@@ -133,7 +135,7 @@ cmd_views() {
             }
             d = d c; j++
           }
-          if (d != "") { delim[++nd] = d; dquoted[nd] = quoted }
+          if (d != "") { delim[++nd] = d; dquoted[nd] = quoted; ddash[nd] = dash }
           i = j; continue
         }
         i++
@@ -160,7 +162,8 @@ cmd_views() {
         # backticks inside the body, and a substitution can span lines,
         # so such a body is analyzed whole.
         if (!dquoted[cur] && ($0 ~ /\$\(/ || $0 ~ /`/)) livehd[hdbase + cur] = 1
-        t = $0; sub(/^[[:space:]]+/, "", t); sub(/[[:space:]]+$/, "", t)
+        # As bash does: the whole line, minus leading tabs for <<-.
+        t = $0; if (ddash[cur]) sub(/^\t+/, "", t)
         if (t == delim[cur]) {
           cur++
           if (cur > nd) { inbody = 0; hdbase += nd; nd = 0 }
@@ -200,6 +203,16 @@ cmd_views() {
       for (j = 1; j <= nx; j++) print xline[j]
     }
   ')
+  # The inside of every quoted string, as lines of their own: a string
+  # run by `bash -c` / `eval` has its own quoting (`bash -c 'git -c
+  # "a=b c" "commit"'`), which the views below then take apart.
+  text=$(printf '%s\n' "$text"; printf '%s\n' "$text" | awk '{
+    l = $0
+    while (match(l, /\047[^\047]*\047|"([^"\\]|\\.)*"/)) {
+      print substr(l, RSTART + 1, RLENGTH - 2)
+      l = substr(l, RSTART + RLENGTH)
+    }
+  }')
   # Views: as written; quotes and backslashes deleted (`g"it" 'commit'`,
   # `bash -c "git commit"`); shell words, blanks inside quotes turned
   # into `_` so a quoted value keeps its word boundaries (`-c 'a=b c'
@@ -237,12 +250,12 @@ CS_X='("([^"\\]|\\.)*"|'"'"'[^'"'"']*'"'"'|`[^`]*`|\\.|[$<]\(([^()]|\(([^()]|\([
 # An option followed by substitutions nested deeper than X takes apart
 # (two levels): the words after it are unknowable, so the hooks look
 # for a verb anywhere after it.
-CS_OPAQUE_OPT='[[:space:]]+-.*([$<]\(.*){4}'
+CS_OPAQUE_OPT='[[:space:]]+-.*(([$<]\(.*){4}|[$<]\([^)]*["'"'"'`])'
 # End of a verb word: a blank, a separator, a quote, a backtick, or EOL.
 CS_END='([[:space:];&|()<>`"'"'"']|$)'
 # Command position: the start of a simple command, after any VAR=value
 # prefixes and a few transparent wrappers.
-CS_CMDPOS='(^|[;&|()`{!]|(^|[^[:alnum:]_.-])(if|then|else|elif|do|while|until|time|coproc)[[:space:]]|[[:space:]](command|builtin|exec|env|nohup|nice|sudo|doas|xargs))[[:space:]]*([A-Za-z_][A-Za-z0-9_]*=[^[:space:]]*[[:space:]]+)*'
+CS_CMDPOS='(^|[;&|()`{!]|(^|[^[:alnum:]_.-])(if|then|else|elif|do|while|until|time|coproc)[[:space:]])[[:space:]]*(([A-Za-z_][A-Za-z0-9_]*=[^[:space:]]*|(command|builtin|exec|env|nohup|nice|sudo|doas|xargs)([[:space:]]+-[^[:space:]]+)*)[[:space:]]+)*'
 # A command-position word holding an expansion (`$GIT`, `"$(which git)"`,
 # `g$'i't`): the program it runs is unknowable here.
 CS_DYN_PROG="${CS_CMDPOS}"'(["'"'"']?`|[^[:space:];&|<>`]*[$])'

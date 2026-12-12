@@ -114,6 +114,9 @@ MERGES=(
   "gh \$sub $M 5"
   "gh pr \$verb 5"
   "gh pr 2>&1 $M 101"
+  "gh api -X PUT repos/o/r/pulls/\$(gh pr view --json number -q .number)/$M"
+  "\"\$SHELL\" <<'EOF'${NL}gh pr $M 101${NL}EOF"
+  "command \"\$GH\" pr $M 5"
   "gh pr 2> >(cat >&2) $M 101"
   "# example\\${NL}gh pr $M 101"
   "<<'EOF' 'bash'${NL}gh pr $M 101${NL}EOF"
@@ -147,6 +150,18 @@ for client in claude codex; do
   for c in "${MERGES[@]}"; do run_case "runs: ${c//$NL/\\n}" e2e-pre-merge.sh ran  "$(bash_cmd "$c")" "$client"; done
   for c in "${SKIPS[@]}";  do run_case "skips: ${c//$NL/\\n}" e2e-pre-merge.sh skip "$(bash_cmd "$c")" "$client"; done
 done
+
+echo "=== e2e-pre-merge.sh: gh aliases ==="
+# A private gh config, so the user's own aliases neither help nor hurt.
+mkdir -p "$SANDBOX/gh"
+printf 'aliases:\n  p: pr\n  pr.land: pr %s --squash\n  v: pr view\n' "$M" > "$SANDBOX/gh/config.yml"
+export GH_CONFIG_DIR="$SANDBOX/gh"
+for client in claude codex; do
+  run_case "alias for pr, then merge" e2e-pre-merge.sh ran  "$(bash_cmd "gh p $M 42")"  "$client"
+  run_case "dotted alias for pr merge" e2e-pre-merge.sh ran "$(bash_cmd "gh pr.land 42")" "$client"
+  run_case "alias for pr view"        e2e-pre-merge.sh skip "$(bash_cmd "gh v 42")"     "$client"
+done
+unset GH_CONFIG_DIR
 
 echo "=== e2e-pre-merge.sh: a run past its budget refuses, never hangs ==="
 # A client that times the hook out lets the merge through, so the hook
@@ -205,16 +220,21 @@ record "run exits 0 on TERM after the budget: still exit 2, fast" "2 fast" \
 # A client that cancels the hook must not leave the run behind, since it
 # sits in its own process group.
 rm -f "$GO_CHILD_PID_FILE"
-bash_cmd "gh pr $M 5" | GO_STUB_SLEEP=60 CLAUDE_PROJECT_DIR="$REPO" bash "$HOOKS/e2e-pre-merge.sh" >/dev/null 2>&1 &
-hook=$!
-for _ in 1 2 3 4 5 6 7 8 9 10; do [ -s "$GO_CHILD_PID_FILE" ] && break; sleep 0.5; done
-kill -TERM "$hook" 2>/dev/null
-wait "$hook" 2>/dev/null
-sleep 0.5
-child=$(cat "$GO_CHILD_PID_FILE" 2>/dev/null)
-alive=no
-[ -n "$child" ] && kill -0 "$child" 2>/dev/null && { alive=yes; kill "$child"; }
-record "cancelled hook stops its run" "started no" "$([ -n "$child" ] && echo started || echo never-started) $alive"
+for ignore in "" 1; do
+  rm -f "$GO_CHILD_PID_FILE"
+  bash_cmd "gh pr $M 5" | GO_STUB_IGNORE_TERM=$ignore GO_STUB_SLEEP=60 CLAUDE_PROJECT_DIR="$REPO" \
+    bash "$HOOKS/e2e-pre-merge.sh" >/dev/null 2>&1 &
+  hook=$!
+  for _ in 1 2 3 4 5 6 7 8 9 10; do [ -s "$GO_CHILD_PID_FILE" ] && break; sleep 0.5; done
+  kill -TERM "$hook" 2>/dev/null
+  wait "$hook" 2>/dev/null
+  sleep 4
+  child=$(cat "$GO_CHILD_PID_FILE" 2>/dev/null)
+  alive=no
+  [ -n "$child" ] && kill -0 "$child" 2>/dev/null && { alive=yes; kill -KILL "$child"; }
+  record "cancelled hook stops its run${ignore:+ (run ignores TERM)}" "started no" \
+    "$([ -n "$child" ] && echo started || echo never-started) $alive"
+done
 
 echo
 echo "PASS: $PASS"
