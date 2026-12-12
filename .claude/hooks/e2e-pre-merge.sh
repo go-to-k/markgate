@@ -52,6 +52,7 @@ for re in \
   "${gh_prog}${gh_opts}${S}+${pr_merge}" \
   "${gh_prog}${gh_opts}${S}+api${CS_END}.*(pulls/[^[:space:]]*/merge|mergePullRequest)" \
   "${CS_DYN_PROG}.*${CS_B}${pr_merge}" \
+  "${gh_prog}${S}+[^;&|]*([\$<]\(|\`)[^;&|]*${CS_B}merge${CS_END}" \
   ${gh_aliases:+"${gh_prog}${gh_opts}${S}+(${gh_aliases#|})${CS_END}"}; do
   if printf '%s' "$views" | cmd_match "$re"; then match=1; break; fi
 done
@@ -81,6 +82,9 @@ set +m
   wait "$s"
   kill -TERM -- "-$run" 2>/dev/null ) &
 watchdog=$!
+# The run is in its own process group, so a client that kills this hook
+# (a cancel) would leave it running unbounded; take it down too.
+trap 'kill -TERM -- "-$run" "$watchdog" 2>/dev/null; exit 2' INT TERM HUP
 wait "$run"
 rc=$?
 if kill "$watchdog" 2>/dev/null; then

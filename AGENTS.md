@@ -261,7 +261,9 @@ message to a temp file first sidesteps all shell escaping.
   the command might execute (`bash <<EOF`, a shell or interpreter or a
   path in command position anywhere in the command), keeps its body;
   a subcommand or program that is an expansion (`git $V`, `$GIT
-  commit`) is refused. Quoted strings are deliberately not excised:
+  commit`), or a verb after an option value holding a substitution
+  too nested to take apart, is refused. Git aliases are followed
+  through leading options and other aliases. Quoted strings are deliberately not excised:
   `bash -c "git commit"` is a real commit.
   Residual, by design — the gates read the command text, not what
   runs: a command built at run time from decoded or computed text
@@ -292,7 +294,8 @@ message to a temp file first sidesteps all shell escaping.
   call through in Codex (documented) and in Claude Code (non-blocking
   error), so the hook never relies on the client timeout: both configs
   set it to 600s and the hook kills its run at 300s
-  (`MARKGATE_E2E_BUDGET_SEC`; a full run takes ~25s) and refuses.
+  (`MARKGATE_E2E_BUDGET_SEC`; a full run takes ~25s) and refuses. A
+  cancelled hook takes its run (its own process group) down with it.
   Residual: a hook that crashes or is killed by the client still
   fails open, which only skips this local smoke — CI runs the suite.
 - `hooks/dogfood-hooks.test.sh` is the Claude + Codex payload matrix

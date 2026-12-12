@@ -107,6 +107,9 @@ MERGES=(
   "gh pr -R o/r $M 5"
   "gh pr --repo=o/r $M 5"
   "gh pr --repo 'o/r' $M 5"
+  "gh -R \$(git remote get-url origin) pr $M 5"
+  "gh pr --repo \$(x) $M 5"
+  "gh -R \$(a \$(b \$(c))) pr $M 5"
   "/opt/homebrew/bin/gh pr $M 5"
   "GH_TOKEN=x gh pr $M 5"
   "env GH_REPO=o/r gh pr $M 5"
@@ -153,6 +156,20 @@ for client in claude codex; do
   record "$client: over budget -> exit 2 within 10s, run stopped" "2 fast no" \
     "$rc $([ "$took" -le 10 ] && echo fast || echo "slow(${took}s)") $alive"
 done
+
+# A client that cancels the hook must not leave the run behind, since it
+# sits in its own process group.
+rm -f "$GO_CHILD_PID_FILE"
+bash_cmd "gh pr $M 5" | GO_STUB_SLEEP=60 CLAUDE_PROJECT_DIR="$REPO" bash "$HOOKS/e2e-pre-merge.sh" >/dev/null 2>&1 &
+hook=$!
+for _ in 1 2 3 4 5 6 7 8 9 10; do [ -s "$GO_CHILD_PID_FILE" ] && break; sleep 0.5; done
+kill -TERM "$hook" 2>/dev/null
+wait "$hook" 2>/dev/null
+sleep 0.5
+child=$(cat "$GO_CHILD_PID_FILE" 2>/dev/null)
+alive=no
+[ -n "$child" ] && kill -0 "$child" 2>/dev/null && { alive=yes; kill "$child"; }
+record "cancelled hook stops its run" "started no" "$([ -n "$child" ] && echo started || echo never-started) $alive"
 
 echo
 echo "PASS: $PASS"

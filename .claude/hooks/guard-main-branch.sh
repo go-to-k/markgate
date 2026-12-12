@@ -62,12 +62,35 @@ branch=$(git branch --show-current 2>/dev/null || echo "")
 # The verbs that create commits on, or move, the current branch.
 verbs='commit|push|merge|rebase|cherry-pick|revert|am'
 # A git alias for one of them -- or for a shell command (`!...`), which
-# could be anything -- is the same verb under another name. Config
-# variable names are alphanumerics and `-` only, so a name is safe to
-# splice into the ERE as is.
+# could be anything -- is the same verb under another name. The
+# expansion is followed through leading options (`-c k=v commit`) and
+# through other aliases, a few levels deep. Config variable names are
+# alphanumerics and `-` only, so a name is safe to splice into the ERE.
 aliases=$(git config --get-regexp '^alias\.' 2>/dev/null | awk -v v="^(${verbs})$" '
-  { name = substr($1, 7); $1 = ""; sub(/^[ \t]+/, ""); split($0, w, /[ \t]+/)
-    if (name ~ /^[A-Za-z0-9-]+$/ && ($0 ~ /^!/ || w[1] ~ v)) printf "|%s", name }')
+  { name = substr($1, 7); $1 = ""; sub(/^[ \t]+/, ""); ex[name] = $0; names[++n] = name }
+  function target(e,    w, k, m) {
+    m = split(e, w, /[ \t]+/)
+    for (k = 1; k <= m; k++) {
+      if (w[k] == "") continue
+      if (w[k] ~ /^-[cC]$/ || w[k] ~ /^--(git-dir|work-tree|namespace|config-env|super-prefix|attr-source)$/) { k++; continue }
+      if (w[k] ~ /^-/) continue
+      return w[k]
+    }
+    return ""
+  }
+  END {
+    for (i = 1; i <= n; i++) {
+      e = ex[names[i]]; hit = 0
+      for (depth = 0; depth < 5; depth++) {
+        if (e ~ /^[ \t]*!/) { hit = 1; break }
+        t = target(e)
+        if (t ~ v) { hit = 1; break }
+        if (!(t in ex)) break
+        e = ex[t]
+      }
+      if (hit && names[i] ~ /^[A-Za-z0-9-]+$/) printf "|%s", names[i]
+    }
+  }')
 verbs="${verbs}${aliases}"
 
 S=$CS_S
@@ -82,6 +105,9 @@ deny=(
   "${git_prog}${git_opts}${S}+(${verbs})${CS_END}"
   # git [opts] <subcommand only known at run time>: `git $V`, `git {commit,}`
   "${git_prog}${git_opts}${S}+[^[:space:];&|()<>]*[\$\`{*?[]"
+  # an option value holding a substitution too deep to take apart,
+  # then a verb anywhere after it: `git -C $(dirname $(pwd)) commit`
+  "${git_prog}${git_opts}${CS_OPAQUE_OPT}.*${CS_B}(${verbs})${CS_END}"
   # an alias defined inline for this one call
   "${git_prog}${git_opts}${S}+(-c${S}*|--config-env(=|${S}+))[\"']?alias\."
   "GIT_CONFIG_(PARAMETERS|KEY_[0-9]+)=.*alias\."

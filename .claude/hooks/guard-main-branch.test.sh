@@ -95,6 +95,13 @@ GIT_FORMS=(
   "--config-env spaced|git --config-env core.x=Y"
   "-c k=v|git -c user.name=x"
   "-c quoted k=v w|git -c \"user.name=a b\""
+  "-C \$( ) value|git -C \$(git rev-parse --show-toplevel)"
+  "-C \$( )/x value|git -C \$(pwd)/x"
+  "-c k=\$( ) value|git -c user.name=\$(whoami)"
+  "-c k=\$(( )) value|git -c x=\$((1+1))"
+  "-C nested \$( \$( ) )|git -C \$(dirname \$(dirname \$(pwd)))"
+  "-C backtick value|git -C \`pwd\`"
+  "--work-tree <( )|git --work-tree <(true)"
   "boolean flags|git --no-pager -P --literal-pathspecs"
   "mixed run|git -c a.b=c --git-dir .git -C x --no-pager"
   "absolute path|/usr/bin/git"
@@ -141,6 +148,8 @@ CONTEXTS=(
   "heredoc piped to sh|cat <<'EOF' | sh${NL}GIT VERB${NL}EOF"
   "heredoc written then run|cat > /tmp/x.sh <<'EOF'${NL}GIT VERB${NL}EOF${NL}bash /tmp/x.sh"
   "heredoc written then ./run|cat > x.sh <<'EOF'${NL}GIT VERB${NL}EOF${NL}chmod +x x.sh && ./x.sh"
+  "heredoc written then make|cat > Makefile <<'EOF'${NL}x:${NL}${TAB}GIT VERB${NL}EOF${NL}make x"
+  "heredoc written then npm run|cat > package.json <<'EOF'${NL}{\"scripts\":{\"x\":\"GIT VERB\"}}${NL}EOF${NL}npm run x"
   "heredoc to python|python3 <<'EOF'${NL}import os; os.system('GIT VERB')${NL}EOF"
   "heredoc inside \$( ) piped to sh|echo \"\$(cat <<'EOF'${NL}GIT VERB${NL}EOF${NL})\" | sh"
 )
@@ -182,9 +191,13 @@ check "inline alias env"         2 "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.c 
 git -C "$REPO" config alias.ci "$V -v"
 git -C "$REPO" config alias.sh '!echo'
 git -C "$REPO" config alias.st status
+git -C "$REPO" config alias.c2 ci
+git -C "$REPO" config alias.wip "-c commit.gpgsign=false $V"
 check "repo alias for a verb"    2 "git ci -m x"
 check "repo alias, compound"     2 "git add -A && git -C /repo ci"
 check "repo shell alias (!)"     2 "git sh"
+check "alias of an alias"        2 "git c2"
+check "alias starting with an option" 2 "git wip"
 
 echo "=== on main: non-writes must be allowed ==="
 check "repo alias for a read"    0 "git st"
@@ -200,6 +213,14 @@ for v in "${VERBS[@]}"; do
   check "PR body in \$(cat <<EOF) / $v"         0 "gh pr create --title t --body \"\$(cat <<'EOF'${NL}Run git $v first.${NL}EOF${NL})\""
   check "heredoc after <<< on the same line / $v" 0 "grep -q . <<< \"\$x\" && cat > f <<'EOF'${NL}git $v${NL}EOF"
 done
+for t in "Open source docs" "tests expect a clean tree" "bash completion" "node script"; do
+  check "issue title \"$t\" with a heredoc body" 0 \
+    "gh issue create --title \"$t\" --body-file - <<'EOF'${NL}steps: git $V -m x${NL}EOF"
+done
+check "trailing backslash in a quoted body, then a real run (bash does not join there)" 2 \
+  "cat > a.sh <<'EOF'${NL}echo a \\${NL}EOF${NL}git $V -m x${NL}cat > b <<'EOF'${NL}y${NL}EOF"
+check "trailing backslash in a quoted body, nothing else" 0 \
+  "cat > a.sh <<'EOF'${NL}echo a \\${NL}git $V${NL}EOF"
 check "two heredocs in one command"      0 "$(printf 'cat > a <<%sA%s\ngit %s x\nA\ncat > b <<%sB%s\ngit push\nB' "'" "'" "$V" "'" "'")"
 check "two heredocs on one line"         0 "cat <<A > a; cat <<B > b${NL}git $V${NL}A${NL}git push${NL}B"
 check "here-string alone"                0 "grep -q . <<< \"\$x\""

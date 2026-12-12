@@ -41,15 +41,6 @@
 cmd_views() {
   local text
   text=$(awk '
-    # 1. join continuations: a line ending in an odd number of backslashes
-    {
-      if (held != "") { $0 = held $0; held = "" }
-      n = match($0, /\\+$/)
-      if (n && RLENGTH % 2 == 1) { held = substr($0, 1, length($0) - 1); next }
-      print
-    }
-    END { if (held != "") print held }
-  ' | awk '
     function push(k) { st[++sp] = k; ad[sp] = 0 }
     function pop() { if (sp > 0) sp-- }
     function isblank(ch) { return ch == " " || ch == "\t" }
@@ -96,25 +87,31 @@ cmd_views() {
           j = i + 2
           if (substr(line, j, 1) == "-") j++
           while (j <= n && isblank(substr(line, j, 1))) j++
-          d = ""
+          d = ""; quoted = 0
           while (j <= n) {
             c = substr(line, j, 1)
             if (isblank(c) || ismeta(c)) break
-            if (c == "\\") { d = d substr(line, j + 1, 1); j += 2; continue }
+            if (c == "\\") { d = d substr(line, j + 1, 1); j += 2; quoted = 1; continue }
             if (c == "\047" || c == "\"") {
-              q = c; j++
+              q = c; j++; quoted = 1
               while (j <= n && substr(line, j, 1) != q) { d = d substr(line, j, 1); j++ }
               j++; continue
             }
             d = d c; j++
           }
-          if (d != "") delim[++nd] = d
+          if (d != "") { delim[++nd] = d; dquoted[nd] = quoted }
           i = j; continue
         }
         i++
       }
     }
+    # A line ending in an odd number of backslashes continues on the next
+    # one -- except inside a heredoc whose delimiter was quoted, where
+    # bash keeps the backslash and the line break as data.
     {
+      if (held != "") { $0 = held $0; held = "" }
+      odd = (match($0, /\\+$/) && RLENGTH % 2 == 1)
+      if (odd && !(inbody && dquoted[cur])) { held = substr($0, 1, length($0) - 1); next }
       line[++nl] = $0
       if (cur <= nd && nd > 0 && inbody) {
         body[nl] = 1
@@ -129,11 +126,15 @@ cmd_views() {
       if (nd > 0) { inbody = 1; cur = 1 }
     }
     END {
+      if (held != "") { line[++nl] = held; body[nl] = inbody }
       keep = inbody   # an unterminated heredoc: strip nothing
       if (!keep) {
         for (i = 1; i <= nl; i++) {
           if (body[i]) continue
-          if (line[i] ~ /(^|[^[:alnum:]_.-])(sh|bash|zsh|dash|ksh|mksh|fish|csh|tcsh|eval|source|exec|xargs|parallel|ssh|python[0-9.]*|node|deno|bun|perl|ruby|php|osascript|expect|script|su|sudo|doas|docker|podman|kubectl)([^[:alnum:]_.-]|$)/) keep = 1
+          # In command position only, so a PR or issue title that says
+          # "bash" or "script" does not count. Wrappers (env, xargs,
+          # sudo, ...) run whatever follows them, so they count too.
+          if (line[i] ~ /(^|[;&|(`{!])[[:space:]]*([A-Za-z_][A-Za-z0-9_]*=[^[:space:]]*[[:space:]]+)*(sh|bash|zsh|dash|ksh|mksh|fish|csh|tcsh|eval|source|exec|command|builtin|env|time|nice|nohup|timeout|xargs|parallel|find|watch|ssh|python[0-9.]*|node|deno|bun|npm|npx|pnpm|yarn|perl|ruby|php|awk|gawk|mawk|sed|make|gmake|just|task|go|cargo|rake|gradle|mvn|osascript|expect|script|su|sudo|doas|docker|podman|kubectl|git)([^[:alnum:]_.-]|$)/) keep = 1
           if (line[i] ~ /(^|[;&|(`{!])[[:space:]]*([A-Za-z_][A-Za-z0-9_]*=[^[:space:]]*[[:space:]]+)*[^[:space:];&|()<>]*\//) keep = 1
           if (line[i] ~ /(^|[;&|(`{!])[[:space:]]*\.[[:space:]]/) keep = 1
         }
@@ -158,7 +159,10 @@ cmd_match() {
 CS_S='[[:space:]]'
 CS_B='(^|[[:space:];&|()`{}!<>"'"'"'])'
 CS_P_PREFIX='([^[:space:];&|()`<>"'"'"']*/)?'
-CS_X='("([^"\\]|\\.)*"|'"'"'[^'"'"']*'"'"'|\\.|[^[:space:];&|()<>"'"'"'\\])+'
+CS_X='("([^"\\]|\\.)*"|'"'"'[^'"'"']*'"'"'|\\.|[$<]\(([^()]|\([^()]*\))*\)|[^[:space:];&|()<>"'"'"'\\])+'
+# An option whose value holds a substitution X could not take apart
+# (nested deeper than one level): the words after it are unknowable.
+CS_OPAQUE_OPT='[[:space:]]+-[^[:space:]]*([[:space:]]+)?[^[:space:]]*([$<]\(|`)'
 # End of a verb word: a blank, a separator, a quote, a backtick, or EOL.
 CS_END='([[:space:];&|()<>`"'"'"']|$)'
 # Command position: the start of a simple command, after any VAR=value
