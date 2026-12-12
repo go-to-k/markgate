@@ -237,38 +237,78 @@ message to a temp file first sidesteps all shell escaping.
   last pass. A vet failure exits 2, so the diagnostic is surfaced
   back to the agent as blocking feedback.
 - `hooks/guard-main-branch.sh` is a PreToolUse hook on Bash: blocks
-  `git commit` / `git push` / `git merge` / `git rebase` when the
-  current branch is `main`. Protects against the "PR merged → local
-  branch still on main (or got switched) → the agent commits to main"
-  mistake, which the project's branch-protection rule catches at
-  push time but only after the commit has already landed locally
-  (expensive to unwind). Exits 2 with a message pointing at the fix
+  `git commit` / `push` / `merge` / `rebase` / `cherry-pick` /
+  `revert` / `am` (and git aliases for them) when the current branch
+  is `main`. Protects against the "PR merged → local branch still on
+  main (or got switched) → the agent commits to main" mistake, which
+  the project's branch-protection rule catches at push time but only
+  after the commit has already landed locally (expensive to unwind).
+  Exits 2 with a message pointing at the fix
   (`git checkout -b <feature-branch>`). Matches the verb anywhere in
   the command, not just at the start: these almost always arrive
   inside a compound (`git add -A && git commit ...`), and a
   prefix-only match let exactly that through once. Global options are
-  matched too (`git -C <dir> commit`), since operating on the repo
-  from another cwd is how the mistake happens in the first place.
-  Heredoc bodies are excised first, so writing a script that merely
-  *contains* a git command is not mistaken for running one —
-  `scripts/e2e.sh` has eight of them. Quoted strings deliberately are
-  not excised: `bash -c "git commit"` is a real commit, so a heredoc
-  body (which the shell can never execute) and a quoted string (which
-  it can) are not the same case.
+  matched too (`git -C <dir> commit`, `git --git-dir .git commit`),
+  since operating on the repo from another cwd is how the mistake
+  happens in the first place.
+- `hooks/lib/command-scan.sh` is the command-text normalization both
+  Bash gates share, so a shape fixed for one is fixed for both. It
+  joins `\`-newline continuations, removes heredoc bodies (found by a
+  quote-, `$(`- and arithmetic-aware scan, so `<<<`, `"<<X"` and
+  `$((1<<n))` are not openers), and matches several views of the
+  text: as written, with quotes removed (`g"it" 'commit'`), as shell
+  words (`-c 'a b' "commit"`), each with redirections removed
+  (`git 2>&1 commit`) and each also flattened to one line (a `$(`
+  spanning lines). Every
+  ambiguity resolves towards a match: an unterminated heredoc, or one
+  the command might execute (`bash <<EOF`, a shell or interpreter or a
+  path in command position anywhere in the command), keeps its body;
+  a subcommand or program that is an expansion (`git $V`, `$GIT
+  commit`), or a verb after an option value holding a substitution
+  too nested to take apart, is refused. Git aliases are followed
+  through leading options and other aliases. Quoted strings are deliberately not excised:
+  `bash -c "git commit"` is a real commit.
+  Residual, by design — the gates read the command text, not what
+  runs: a command built at run time from decoded or computed text
+  (`eval "$(… | base64 -d)"`), a script file already on disk, a shell
+  alias or function from the user's profile, and git config pulled in
+  through an environment variable (`GIT_CONFIG_GLOBAL=f`) all pass.
+  So does a heredoc-written file run by a program the executor list
+  does not name (`tsx x.ts`, a bare name found through `PATH=.`): the
+  list in `command-scan.sh` covers shells, wrappers and the common
+  interpreters and runners, and cannot be complete.
+  Known false positives, accepted as the fail-closed side: a quoted
+  string that mentions a verb (`rg 'git push'`), an unquoted heredoc
+  containing `$( )` analyzed whole, and defining or using an inline
+  git alias on main.
+  They guard against a mistaken command, not a hostile one;
+  branch protection is the enforcement.
 - `hooks/guard-main-branch.test.sh` is the matrix for the above. Run
-  it after touching that hook: `bash
-  .claude/hooks/guard-main-branch.test.sh` (exit code = failures).
-  It asserts **both** directions, because the hook has failed in both
-  — once missing a real commit, once blocking a file write — and each
-  failure is silent in its own way: a miss puts a commit on `main`, a
-  false positive teaches the reader to route around the guard. Adding
-  a case to only the direction that last broke is how the other one
-  comes back.
+  it after touching that hook or the lib: `bash
+  .claude/hooks/guard-main-branch.test.sh` (exit code = failures;
+  `VERBOSE=1` lists passes). It asserts **both** directions, because
+  the hook has failed in both — missing real commits, and blocking a
+  file write — and each failure is silent in its own way: a miss puts
+  a commit on `main`, a false positive teaches the reader to route
+  around the guard. Cases are classes, not single inputs: every git
+  spelling (separators, global options, paths, quoting, wrappers) and
+  every context (compounds, substitutions, `-c` strings, here-strings,
+  heredoc shapes) runs with every verb, under both payloads. Add a
+  new shape to the class table, not as a one-off case.
 - `hooks/e2e-pre-merge.sh` is a PreToolUse hook on Bash: before any
-  `gh pr merge ...` it runs `.claude/scripts/e2e.sh` (the full
-  black-box CLI smoke), wrapped in `markgate run` so unchanged
-  repos skip in ~0.1s. Failure exits 2 and blocks the merge. The
-  same script is invokable manually via the `verify-e2e` skill.
+  command that runs `gh pr merge` (anywhere in it, same normalization
+  as above, plus `gh api` on a pull's merge endpoint and gh aliases)
+  it runs `.claude/scripts/e2e.sh` (the full black-box CLI smoke),
+  wrapped in `markgate run` so unchanged repos skip in ~0.1s. Failure
+  exits 2 and blocks the merge. The same script is invokable manually
+  via the `verify-e2e` skill. A timed-out PreToolUse hook lets the
+  call through in Codex (documented) and in Claude Code (non-blocking
+  error), so the hook never relies on the client timeout: both configs
+  set it to 600s and the hook kills its run at 300s
+  (`MARKGATE_E2E_BUDGET_SEC`; a full run takes ~25s) and refuses. A
+  cancelled hook takes its run (its own process group) down with it.
+  Residual: a hook that crashes or is killed by the client still
+  fails open, which only skips this local smoke — CI runs the suite.
 - `hooks/dogfood-hooks.test.sh` is the Claude + Codex payload matrix
   for the two dogfooding hooks above (which payloads reach `go run`,
   and from which directory). `guard-main-branch.test.sh` likewise runs
@@ -276,7 +316,8 @@ message to a temp file first sidesteps all shell escaping.
 - `scripts/agent-parity.sh` checks the Claude / Codex wiring stays in
   step: the skills symlink, every `.claude/settings.json` hook script
   wired in `.codex/hooks.json` for the same event with a matcher that
-  covers the Codex tool name, and no un-mirrored `.claude/agents/`.
+  covers the Codex tool name, the same explicit timeout in both, and
+  no un-mirrored `.claude/agents/`.
   CI's `harness` job runs it together with both hook test matrices.
 - `scripts/e2e.sh` is the black-box CLI smoke (built binary +
   `git init` sandboxes per section). Covers original primitives

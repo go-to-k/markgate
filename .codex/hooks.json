@@ -10,7 +10,8 @@
           },
           {
             "type": "command",
-            "command": "AGENT_CLIENT=codex exec \"$(git rev-parse --show-toplevel)/.claude/hooks/e2e-pre-merge.sh\""
+            "command": "AGENT_CLIENT=codex exec \"$(git rev-parse --show-toplevel)/.claude/hooks/e2e-pre-merge.sh\"",
+            "timeout": 600
           }
         ]
       }

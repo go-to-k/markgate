@@ -8,10 +8,11 @@
 # the commit has to be unwound (cherry-pick to a new branch, reset
 # main). This hook catches the mistake at commit time.
 #
-# Blocks `git commit`, `git push`, `git merge`, `git rebase` when the
-# current branch is `main`. Exits 2 so Claude Code surfaces it as a
-# blocking error and Claude sees the diagnostic. Exits 0 silently on
-# non-git or off-main commands.
+# Blocks `git commit` / `push` / `merge` / `rebase` / `cherry-pick` /
+# `revert` / `am` (and git aliases for them) when the current branch is
+# `main`. Exits 2 so the client surfaces it as a blocking error and the
+# agent sees the diagnostic. Exits 0 silently on non-git or off-main
+# commands.
 #
 # Input (stdin): the tool-use JSON from Claude Code or Codex; we need
 # .tool_input.command.
@@ -23,56 +24,26 @@ command=$(printf '%s' "$input" | jq -r '.tool_input.command // empty')
 # Matched anywhere in the command, not only at the start: these arrive
 # inside a compound far more often than alone
 # (`git add -A && git commit ...`), and a prefix-only match let exactly
-# that through once. The global-option run covers `git -C <dir> commit`
-# and `git -c k=v commit`, which is how the mistake reaches a repo the
-# shell is not sitting in -- the situation that caused it. Requiring a
-# word boundary after the verb keeps read-only lookalikes out
-# (`git merge-tree`), and anchoring the left side keeps `mygit commit`
-# and `git log --grep commit` out.
-# Heredoc bodies are data, not commands: the outer shell never executes
-# them, so a script that merely CONTAINS `git commit` -- e2e.sh seeds
-# sandbox repos and has eight of them -- must not be mistaken for one
-# that runs it. Excised before matching, keeping the line that opens the
-# heredoc since it can carry a real command before the `<<`.
+# that through once (#80). The global-option run covers `git -C <dir>
+# commit`, `git --git-dir .git commit` and `git -c k=v commit`, which is
+# how the mistake reaches a repo the shell is not sitting in. Requiring a
+# word end after the verb keeps read-only lookalikes out (`git
+# merge-tree`), and anchoring the left side keeps `mygit commit` and
+# `git log --grep commit` out.
 #
-# Quoted strings deliberately get no such treatment: `bash -c "git
-# commit -m x"` is a real commit, so stripping quoted regions would turn
-# a block into a miss. The asymmetry is the point -- a heredoc body
-# cannot be a command, a quoted string can.
-strip_heredocs() {
-  awk '
-    inbody {
-      body = $0
-      sub(/^[[:space:]]+/, "", body)
-      if (body == delim) { inbody = 0 }
-      next
-    }
-    {
-      print
-      line = $0
-      while (match(line, /<<-?[[:space:]]*("[^"]+"|'"'"'[^'"'"']+'"'"'|[A-Za-z_][A-Za-z0-9_]*)/)) {
-        d = substr(line, RSTART, RLENGTH)
-        sub(/^<<-?[[:space:]]*/, "", d)
-        gsub(/["'"'"']/, "", d)
-        delim = d
-        inbody = 1
-        line = substr(line, RSTART + RLENGTH)
-      }
-    }
-  '
-}
+# The text is normalized first (lib/command-scan.sh: continuations,
+# heredoc bodies, quote removal); that file says why each step is safe.
+# Quoted strings are NOT excised: `bash -c "git commit"` is a real
+# commit. A heredoc body is excised because the shell never executes
+# it -- and kept whenever something in the command might.
+# shellcheck source=lib/command-scan.sh
+. "$(dirname "${BASH_SOURCE[0]}")/lib/command-scan.sh"
 
-# Matched anywhere in the command, not only at the start: these arrive
-# inside a compound far more often than alone
-# (`git add -A && git commit ...`), and a prefix-only match let exactly
-# that through once. The global-option run covers `git -C <dir> commit`
-# and `git -c k=v commit`, which is how the mistake reaches a repo the
-# shell is not sitting in -- the situation that caused it. Requiring a
-# word boundary after the verb keeps read-only lookalikes out
-# (`git merge-tree`), and anchoring the left side keeps `mygit commit`
-# and `git log --grep commit` out.
-git_write_verb='(^|[^[:alnum:]_./-])git(( +-[cC] +[^ ]+)|( +--[a-z][a-z-]*(=[^ ]+)?)|( +-[a-zA-Z]))* +(commit|push|merge|rebase)([[:space:]]|$)'
-if ! printf '%s' "$command" | strip_heredocs | grep -Eq "$git_write_verb"; then
+views=$(printf '%s' "$command" | cmd_views)
+
+# A command that mentions neither git nor an expansion in command
+# position cannot reach a git write: skip the branch and config lookups.
+if ! printf '%s' "$views" | cmd_match "git|${CS_DYN_PROG}"; then
   exit 0
 fi
 
@@ -86,10 +57,84 @@ fi
 cd "$project_dir" || exit 0
 
 branch=$(git branch --show-current 2>/dev/null || echo "")
-if [ "$branch" = "main" ]; then
-  printf '[markgate hook] Refusing `%s` on main.\n' "$command" >&2
-  printf 'Create or switch to a feature branch first (e.g. git checkout -b docs/short-name).\n' >&2
-  exit 2
-fi
+[ "$branch" = "main" ] || exit 0
+
+# The verbs that create commits on, or move, the current branch.
+verbs='commit|push|merge|rebase|cherry-pick|revert|am'
+# A git alias for one of them -- or for a shell command (`!...`), which
+# could be anything -- is the same verb under another name. The
+# expansion is followed through leading options (`-c k=v commit`) and
+# through other aliases, a few levels deep. Names compare case-
+# insensitively, as git does; a dotted name (`alias.a.b`) is escaped
+# for the ERE.
+aliases=$(git config --get-regexp '^alias\.' 2>/dev/null | awk -v v="^(${verbs})$" '
+  { name = tolower(substr($1, 7)); $1 = ""; sub(/^[ \t]+/, ""); ex[name] = $0; names[++n] = name }
+  function target(e,    w, k, m) {
+    m = split(e, w, /[ \t]+/)
+    for (k = 1; k <= m; k++) {
+      if (w[k] == "") continue
+      if (w[k] ~ /^-[cC]$/ || w[k] ~ /^--(git-dir|work-tree|namespace|config-env|super-prefix|attr-source)$/) { k++; continue }
+      if (w[k] ~ /^-/) continue
+      return w[k]
+    }
+    return ""
+  }
+  END {
+    for (i = 1; i <= n; i++) {
+      e = ex[names[i]]; hit = 0
+      # Past 10 levels (or a cycle, which git rejects anyway) the
+      # alias counts as a verb rather than as unknown.
+      for (depth = 0; depth <= 10; depth++) {
+        if (depth == 10) { hit = 1; break }
+        if (e ~ /^[ \t]*!/) { hit = 1; break }
+        # Quoted words cannot be split here like git splits them; count
+        # the alias if any word in it is a verb or another alias.
+        if (e ~ /["\047\\]/) {
+          q = e; gsub(/["\047\\]/, "", q); m = split(q, qw, /[ \t]+/)
+          for (k = 1; k <= m; k++) if (qw[k] ~ v || (tolower(qw[k]) in ex && tolower(qw[k]) != names[i])) hit = 1
+          if (hit) break
+        }
+        t = target(e)
+        if (t ~ v) { hit = 1; break }
+        t = tolower(t)
+        if (!(t in ex)) break
+        e = ex[t]
+      }
+      if (hit && names[i] ~ /^[A-Za-z0-9._-]+$/) { nm = names[i]; gsub(/\./, "\\.", nm); printf "|%s", nm }
+    }
+  }')
+verbs="${verbs}${aliases}"
+
+S=$CS_S
+X=$CS_X
+git_prog="${CS_B}${CS_P_PREFIX}git"
+# Global options: the value-taking ones (git matches these names exactly,
+# no abbreviations; the value may be attached or separate), then any
+# boolean flag.
+git_opts="(${S}+(-[cC]${S}*${X}|--(git-dir|work-tree|namespace|config-env|super-prefix|attr-source)(=${X}|${S}+${X})|-[pPvh]|--(exec-path|list-cmds)(=${X})?|--(no-pager|paginate|bare|no-replace-objects|no-lazy-fetch|literal-pathspecs|glob-pathspecs|noglob-pathspecs|icase-pathspecs|no-optional-locks|no-advice|html-path|man-path|info-path|version|help)))*"
+deny=(
+  # git [opts] <verb>
+  "${git_prog}${git_opts}${S}+(${verbs})${CS_END}"
+  # git [opts] <subcommand only known at run time>: `git $V`, `git {commit,}`
+  "${git_prog}${git_opts}${S}+([^-[:space:];&|()<>][^[:space:];&|()<>]*)?[\$\`{*?[]"
+  # an option value holding substitutions too deep to take apart, then
+  # a verb anywhere after it: `git -C $(a $(b $(c | d))) commit`
+  "${git_prog}${git_opts}${CS_OPAQUE_OPT}.*${CS_B}(${verbs})${CS_END}"
+  # an alias defined inline for this one call
+  "${git_prog}${git_opts}${S}+(-c${S}*|--config-env(=|${S}+))[\"']?alias\."
+  "GIT_CONFIG_(PARAMETERS|KEY_[0-9]+)=.*alias\."
+  # an alias for a verb defined in this same command: `git config
+  # alias.ship push && git ship` (the lookup above ran before it exists)
+  "${git_prog}${git_opts}${S}+config${CS_END}[^;&|]*alias\.[A-Za-z0-9-]+[=[:space:]_]+[\"']?(!|-|(${verbs})${CS_END})"
+  # a program that is itself an expansion (`$GIT commit`), then a verb
+  "${CS_DYN_PROG}[^;&|]*${CS_B}(${verbs})${CS_END}"
+)
+for re in "${deny[@]}"; do
+  if printf '%s' "$views" | cmd_match "$re"; then
+    printf '[markgate hook] Refusing `%s` on main.\n' "$command" >&2
+    printf 'Create or switch to a feature branch first (e.g. git checkout -b docs/short-name).\n' >&2
+    exit 2
+  fi
+done
 
 exit 0

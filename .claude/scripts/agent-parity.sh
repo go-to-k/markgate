@@ -91,6 +91,22 @@ while IFS=$'\t' read -r event _ script; do
   printf '%s\n' "$claude_pairs" | awk -F'\t' -v e="$event" -v s="$script" '$1==e && $3==s {f=1} END {exit !f}' ||
     fail "$event $script is wired for Codex but not in .claude/settings.json"
 done <<< "$codex_pairs"
+# A timed-out PreToolUse hook lets the call through in both clients, so
+# a slow gate's budget (e2e-pre-merge.sh kills its run well inside it)
+# only holds if both clients give the hook the same, explicit timeout.
+timeouts='.hooks | to_entries[] | .value[] | .hooks[]
+  | "\(.command | capture("(?<p>\\.claude/hooks/[^\" ]+)").p)\t\(.timeout // "default")"'
+if [ "$(jq -r "$timeouts" .claude/settings.json | sort)" = "$(jq -r "$timeouts" .codex/hooks.json | sort)" ]; then
+  pass "hook timeouts match across clients"
+else
+  fail "hook timeouts differ between .claude/settings.json and .codex/hooks.json"
+fi
+if jq -r "$timeouts" .claude/settings.json | grep -qx '.claude/hooks/e2e-pre-merge.sh	600'; then
+  pass "e2e-pre-merge.sh has an explicit 600s timeout"
+else
+  fail "e2e-pre-merge.sh needs an explicit \"timeout\": 600 (its run budget is sized against it)"
+fi
+
 if jq -e '[.hooks[][].hooks[].command | test("AGENT_CLIENT=codex")] | all' .codex/hooks.json >/dev/null; then
   pass "every Codex hook runs with AGENT_CLIENT=codex"
 else
