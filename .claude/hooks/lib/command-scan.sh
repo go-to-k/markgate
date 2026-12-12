@@ -40,9 +40,31 @@
 # aliases/functions from the user's profile, and git config read from a
 # file named by an environment variable.
 
+# A redirection with its target (a plain, quoted or substituted word).
+CS_REDIR='[0-9]*(&>>?|[<>]+&?)[[:space:]]*([^[:space:];&|()<>"'"'"'`]|"[^"]*"|'"'"'[^'"'"']*'"'"'|[$<>][(]([^()]|[(][^()]*[)])*[)])*'
+# awk functions shared by the passes below (REDIR comes in via -v).
+CS_AWK_FUNCS='    # Shell words: blanks inside quotes become `_`, then quotes and
+    # backslashes go, so `FOO='"'"'a b'"'"' bash` reads `FOO=a_b bash`.
+    function words(l,    out, q, i, c) {
+      out = ""; q = ""
+      for (i = 1; i <= length(l); i++) {
+        c = substr(l, i, 1)
+        if (q == "" && c == "\\") { out = out (substr(l, i + 1, 1) ~ /[ \t]/ ? "_" : substr(l, i + 1, 1)); i++; continue }
+        if (q == "" && (c == "\047" || c == "\"")) { q = c; continue }
+        if (q != "" && c == q) { q = ""; continue }
+        if (q != "" && (c == " " || c == "\t")) { out = out "_"; continue }
+        out = out c
+      }
+      return out
+    }
+    # Redirections removed, target included (a quoted word or a
+    # substitution too): `git 2>"$(x)" push`, `<<EOF bash`.
+    function unredir(l) { gsub(REDIR, " ", l); return l }
+'
+
 cmd_views() {
   local text
-  text=$(awk '
+  text=$(awk -v REDIR="$CS_REDIR" "$CS_AWK_FUNCS"'
     function push(k) { st[++sp] = k; ad[sp] = 0 }
     function pop() { if (sp > 0) sp-- }
     function isblank(ch) { return ch == " " || ch == "\t" }
@@ -123,12 +145,17 @@ cmd_views() {
     {
       if (held != "") { $0 = held $0; held = "" }
       odd = (match($0, /\\+$/) && RLENGTH % 2 == 1)
-      if (odd && !(inbody && dquoted[cur])) { held = substr($0, 1, length($0) - 1); next }
+      if (xjoin != "") { xline[++nx] = xjoin $0; xjoin = "" }
+      if (odd && !(inbody && dquoted[cur])) {
+        # A `#` may start a comment, which ends at the newline whatever
+        # the backslash says. Keep the line as it is and add the joined
+        # reading as an extra line, so either reading is analyzed.
+        if (!inbody && $0 ~ /(^|[[:space:];&|(])#/) xjoin = substr($0, 1, length($0) - 1)
+        else { held = substr($0, 1, length($0) - 1); next }
+      }
       line[++nl] = $0
       if (cur <= nd && nd > 0 && inbody) {
         body[nl] = 1; hd[nl] = hdbase + cur
-        # Without a quoted delimiter the shell still expands $( ) and
-        # backticks inside the body, so those lines run.
         # Without a quoted delimiter the shell still expands $( ) and
         # backticks inside the body, and a substitution can span lines,
         # so such a body is analyzed whole.
@@ -153,43 +180,44 @@ cmd_views() {
           # a quoted program name (`"bash" <<EOF`) still counts.
           # And with redirections removed: `<<EOF bash` runs bash.
           u = line[i]; gsub(/["\047\\]/, "", u)
-          r = line[i]; gsub(/[0-9]*(&>>?|[<>]+&?)[[:space:]]*[^[:space:];&|()<>]*/, " ", r)
-          if (keep_line(u) || keep_line(line[i]) || keep_line(r)) keep = 1
+          if (keep_line(line[i]) || keep_line(u) || keep_line(unredir(line[i])) || keep_line(unredir(words(line[i])))) keep = 1
         }
       }
-      for (i = 1; i <= nl; i++) if (keep || !body[i] || livehd[hd[i]]) print line[i]
+      # A kept body may be run by a shell that joins continuations even
+      # where the outer one did not (a quoted delimiter), so join there.
+      pend = ""
+      for (i = 1; i <= nl; i++) {
+        if (!(keep || !body[i] || livehd[hd[i]])) continue
+        l = line[i]
+        if (body[i]) {
+          if (pend != "") { l = pend l; pend = "" }
+          if (match(l, /\\+$/) && RLENGTH % 2 == 1) { pend = substr(l, 1, length(l) - 1); continue }
+        } else if (pend != "") { print pend; pend = "" }
+        print l
+      }
+      if (pend != "") print pend
+      if (xjoin != "") print xjoin
+      for (j = 1; j <= nx; j++) print xline[j]
     }
   ')
-  # A body that is kept may be run by a shell that joins continuations
-  # even where the outer one did not (a quoted-delimiter body), so
-  # join again over the kept text.
-  text=$(printf '%s\n' "$text" | awk '
-    { if (held != "") { $0 = held $0; held = "" }
-      if (match($0, /\\+$/) && RLENGTH % 2 == 1) { held = substr($0, 1, length($0) - 1); next }
-      print }
-    END { if (held != "") print held }')
-  {
-    # as written
-    printf '%s\n' "$text"
-    # quotes and backslashes deleted: `g"it" 'commit'`, `bash -c "git commit"`
-    printf '%s\n' "$text" | tr -d "\"'\\\\"
-    # shell words: blanks inside quotes become `_` first, so a quoted
-    # value keeps its word boundaries (`-c 'a=b c' "commit"` -> `-c
-    # a=b_c commit`)
-    printf '%s\n' "$text" | awk '{
-      out = ""; q = ""
-      for (i = 1; i <= length($0); i++) {
-        c = substr($0, i, 1)
-        if (q == "" && c == "\\") { out = out (substr($0, i + 1, 1) ~ /[ \t]/ ? "_" : substr($0, i + 1, 1)); i++; continue }
-        if (q == "" && (c == "\047" || c == "\"")) { q = c; continue }
-        if (q != "" && c == q) { q = ""; continue }
-        if (q != "" && (c == " " || c == "\t")) { out = out "_"; continue }
-        out = out c
-      }
-      print out }'
-  } | awk '{ print }
-    # each of those again with redirections removed: `git 2>&1 commit`
-    { r = $0; gsub(/[0-9]*(&>>?|[<>]+&?)[[:space:]]*[^[:space:];&|()<>]*/, " ", r); if (r != $0) print r }'
+  # Views: as written; quotes and backslashes deleted (`g"it" 'commit'`,
+  # `bash -c "git commit"`); shell words, blanks inside quotes turned
+  # into `_` so a quoted value keeps its word boundaries (`-c 'a=b c'
+  # "commit"` -> `-c a=b_c commit`).
+  # Each view is printed line by line and then once more as one line
+  # (newlines read as `;`) for constructs that span lines (`git -C
+  # "$(<NL>pwd<NL>)" push`); views are never joined to each other.
+  local view
+  for view in \
+    "$text" \
+    "$(printf '%s\n' "$text" | tr -d "\"'\\\\")" \
+    "$(printf '%s\n' "$text" | awk -v REDIR="$CS_REDIR" "$CS_AWK_FUNCS"'{ print words($0) }')"; do
+    # as is, then with redirections removed: `git 2>&1 commit`
+    for view in "$view" "$(printf '%s\n' "$view" | awk -v REDIR="$CS_REDIR" "$CS_AWK_FUNCS"'{ print unredir($0) }')"; do
+      printf '%s\n' "$view"
+      printf '%s\n' "$view" | awk 'NF { flat = flat $0 "; " } END { print flat }'
+    done
+  done
 }
 
 # cmd_match <ERE> -- true if the ERE matches any line of the views of the
@@ -205,10 +233,11 @@ cmd_match() {
 CS_S='[[:space:]]'
 CS_B='(^|[[:space:];&|()`{}!<>"'"'"'])'
 CS_P_PREFIX='([^[:space:];&|()`<>"'"'"']*/)?'
-CS_X='("([^"\\]|\\.)*"|'"'"'[^'"'"']*'"'"'|\\.|[$<]\(([^()]|\([^()]*\))*\)|[^[:space:];&|()<>"'"'"'\\])+'
-# An option whose value holds a substitution X could not take apart
-# (nested deeper than one level): the words after it are unknowable.
-CS_OPAQUE_OPT='[[:space:]]+-[^[:space:]]*([[:space:]]+)?[^[:space:]]*([$<]\([^)]*[$<]\(|`)'
+CS_X='("([^"\\]|\\.)*"|'"'"'[^'"'"']*'"'"'|`[^`]*`|\\.|[$<]\(([^()]|\(([^()]|\([^()]*\))*\))*\)|[^[:space:];&|()<>"'"'"'`\\])+'
+# An option followed by substitutions nested deeper than X takes apart
+# (two levels): the words after it are unknowable, so the hooks look
+# for a verb anywhere after it.
+CS_OPAQUE_OPT='[[:space:]]+-.*([$<]\(.*){4}'
 # End of a verb word: a blank, a separator, a quote, a backtick, or EOL.
 CS_END='([[:space:];&|()<>`"'"'"']|$)'
 # Command position: the start of a simple command, after any VAR=value
@@ -216,4 +245,4 @@ CS_END='([[:space:];&|()<>`"'"'"']|$)'
 CS_CMDPOS='(^|[;&|()`{!]|(^|[^[:alnum:]_.-])(if|then|else|elif|do|while|until|time|coproc)[[:space:]]|[[:space:]](command|builtin|exec|env|nohup|nice|sudo|doas|xargs))[[:space:]]*([A-Za-z_][A-Za-z0-9_]*=[^[:space:]]*[[:space:]]+)*'
 # A command-position word holding an expansion (`$GIT`, `"$(which git)"`,
 # `g$'i't`): the program it runs is unknowable here.
-CS_DYN_PROG="${CS_CMDPOS}"'[^[:space:];&|<>]*[$`]'
+CS_DYN_PROG="${CS_CMDPOS}"'(["'"'"']?`|[^[:space:];&|<>`]*[$])'

@@ -255,8 +255,11 @@ message to a temp file first sidesteps all shell escaping.
   Bash gates share, so a shape fixed for one is fixed for both. It
   joins `\`-newline continuations, removes heredoc bodies (found by a
   quote-, `$(`- and arithmetic-aware scan, so `<<<`, `"<<X"` and
-  `$((1<<n))` are not openers), and matches every line both as written
-  and with quotes and backslashes removed (`g"it" 'commit'`). Every
+  `$((1<<n))` are not openers), and matches several views of the
+  text: as written, with quotes removed (`g"it" 'commit'`), as shell
+  words (`-c 'a b' "commit"`), each with redirections removed
+  (`git 2>&1 commit`) and each also flattened to one line (a `$(`
+  spanning lines). Every
   ambiguity resolves towards a match: an unterminated heredoc, or one
   the command might execute (`bash <<EOF`, a shell or interpreter or a
   path in command position anywhere in the command), keeps its body;
@@ -274,6 +277,10 @@ message to a temp file first sidesteps all shell escaping.
   does not name (`tsx x.ts`, a bare name found through `PATH=.`): the
   list in `command-scan.sh` covers shells, wrappers and the common
   interpreters and runners, and cannot be complete.
+  Known false positives, accepted as the fail-closed side: a quoted
+  string that mentions a verb (`rg 'git push'`), an unquoted heredoc
+  containing `$( )` analyzed whole, and defining or using an inline
+  git alias on main.
   They guard against a mistaken command, not a hostile one;
   branch protection is the enforcement.
 - `hooks/guard-main-branch.test.sh` is the matrix for the above. Run

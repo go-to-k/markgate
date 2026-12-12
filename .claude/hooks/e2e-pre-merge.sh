@@ -55,12 +55,15 @@ for re in \
   "${gh_prog}${gh_opts}${S}+([^-[:space:];&|()<>][^[:space:];&|()<>]*)?[\$\`]" \
   "${gh_prog}${gh_opts}${S}+pr${gh_opts}${S}+([^-[:space:];&|()<>][^[:space:];&|()<>]*)?[\$\`]" \
   "${gh_prog}${S}+[^;&|]*([\$<]\(|\`)[^;&|]*${CS_B}merge${CS_END}" \
+  "${gh_prog}${gh_opts}${S}+alias${S}+set${S}[^;&|]*(${CS_B}pr[[:space:]_]+merge${CS_END}|[[:space:]_]!)" \
   ${gh_aliases:+"${gh_prog}${gh_opts}${S}+(${gh_aliases#|})${CS_END}"}; do
   if printf '%s' "$views" | cmd_match "$re"; then match=1; break; fi
 done
-# A GraphQL query spans lines; look at the command as one line for it.
-if [ -z "$match" ] && printf '%s' "$views" | tr '\n' ' ' |
-    cmd_match "${gh_prog}${gh_opts}${S}+api${CS_END}.*mergePullRequest"; then
+# A GraphQL mutation can span lines or come in on stdin from a heredoc
+# (`gh api graphql --input - <<EOF`), which the views drop as data; so
+# `gh api` in the views plus mergePullRequest anywhere in the raw text.
+if [ -z "$match" ] && printf '%s' "$views" | cmd_match "${gh_prog}${gh_opts}${S}+api${CS_END}" &&
+    printf '%s' "$command" | tr '\n' ' ' | cmd_match 'mergePullRequest'; then
   match=1
 fi
 [ -n "$match" ] || exit 0

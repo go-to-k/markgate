@@ -115,9 +115,9 @@ deny=(
   "${git_prog}${git_opts}${S}+(${verbs})${CS_END}"
   # git [opts] <subcommand only known at run time>: `git $V`, `git {commit,}`
   "${git_prog}${git_opts}${S}+([^-[:space:];&|()<>][^[:space:];&|()<>]*)?[\$\`{*?[]"
-  # an option value holding a substitution too deep to take apart,
-  # then a verb anywhere after it: `git -C $(dirname $(pwd)) commit`
-  "${git_prog}${git_opts}${CS_OPAQUE_OPT}[^;&|]*${CS_B}(${verbs})${CS_END}"
+  # an option value holding substitutions too deep to take apart, then
+  # a verb anywhere after it: `git -C $(a $(b $(c | d))) commit`
+  "${git_prog}${git_opts}${CS_OPAQUE_OPT}.*${CS_B}(${verbs})${CS_END}"
   # an alias defined inline for this one call
   "${git_prog}${git_opts}${S}+(-c${S}*|--config-env(=|${S}+))[\"']?alias\."
   "GIT_CONFIG_(PARAMETERS|KEY_[0-9]+)=.*alias\."
