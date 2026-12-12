@@ -25,7 +25,8 @@ to `completed` on non-trivial work.
 
 ## Phase 3 — implementation discipline
 
-- Use `TodoWrite` to break the work into verifiable steps.
+- Use `TodoWrite` (Codex: `update_plan`) to break the work into
+  verifiable steps.
 - Keep diffs minimal — no drive-by refactors, no hypothetical
   configurability, no "just in case" validation.
 - **Check your branch before every `git commit` / `git push`.**
@@ -113,7 +114,8 @@ found a real defect all five, including a blocker that broke the
 exact workflow the README recommends.
 
 So for anything that changes behavior, get an independent review
-before asking for merge — a subagent with `isolation: "worktree"`,
+before asking for merge — a subagent with `isolation: "worktree"`
+(Codex: a sub-agent working in its own `git worktree add` checkout),
 briefed to *verify claims by running things* rather than read the
 diff, and told the author judged its own work. Hand it the failure
 modes to hunt, not a summary of what you did.

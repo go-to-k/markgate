@@ -29,7 +29,7 @@ test_view:
 # Pinned rather than "whatever is on $PATH": .golangci.yml is v2-format,
 # so a v1 binary exits with a config error and lints nothing. That failure
 # reads like a repo problem, not "your lint did not run", which is the
-# wrong way for this to fail given CLAUDE.md requires it before pushing.
+# wrong way for this to fail given AGENTS.md requires it before pushing.
 # The version lives in .golangci-version, also read by .github/workflows/ci.yml.
 GOLANGCI_LINT_VERSION := $(shell cat .golangci-version)
 

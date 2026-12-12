@@ -1,0 +1,30 @@
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "AGENT_CLIENT=codex exec \"$(git rev-parse --show-toplevel)/.claude/hooks/guard-main-branch.sh\""
+          },
+          {
+            "type": "command",
+            "command": "AGENT_CLIENT=codex exec \"$(git rev-parse --show-toplevel)/.claude/hooks/e2e-pre-merge.sh\""
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "apply_patch|Edit|Write",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "AGENT_CLIENT=codex exec \"$(git rev-parse --show-toplevel)/.claude/hooks/go-vet-on-edit.sh\""
+          }
+        ]
+      }
+    ]
+  }
+}
