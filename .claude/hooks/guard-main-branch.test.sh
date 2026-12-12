@@ -33,13 +33,31 @@ FAIL=0
 # the very hook it tests when an agent edits it from main.
 V="com""mit"
 
+mkdir -p "$REPO/sub"
+
 # want=2 means "must refuse", want=0 means "must allow".
+# Every case runs twice, once per client. Claude Code exports
+# CLAUDE_PROJECT_DIR; Codex does not, and sends turn_id plus the session's
+# cwd instead. The Codex run starts from / with cwd pointing into a
+# subdirectory, so a hook that read the branch of its own process cwd
+# instead of the session's repo would allow every case and fail the
+# refusals below.
 check() {
   local label="$1" want="$2" cmd="$3"
-  local payload
-  payload=$(CMD="$cmd" python3 -c 'import json,os;print(json.dumps({"tool_input":{"command":os.environ["CMD"]}}))')
+  local payload got
+  payload=$(CMD="$cmd" python3 -c 'import json,os;print(json.dumps({"tool_name":"Bash","tool_input":{"command":os.environ["CMD"]}}))')
   printf '%s' "$payload" | CLAUDE_PROJECT_DIR="$REPO" bash "$HOOK" >/dev/null 2>&1
-  local got=$?
+  got=$?
+  record "claude: $label" "$want" "$got"
+
+  payload=$(CMD="$cmd" CWD="$REPO/sub" python3 -c 'import json,os;print(json.dumps({"tool_name":"Bash","turn_id":"t1","model":"m","cwd":os.environ["CWD"],"tool_input":{"command":os.environ["CMD"]}}))')
+  (cd / && printf '%s' "$payload" | env -u CLAUDE_PROJECT_DIR AGENT_CLIENT=codex bash "$HOOK" >/dev/null 2>&1)
+  got=$?
+  record "codex:  $label" "$want" "$got"
+}
+
+record() {
+  local label="$1" want="$2" got="$3"
   if [ "$got" = "$want" ]; then
     PASS=$((PASS+1)); printf '  PASS  %s\n' "$label"
   else

@@ -13,7 +13,7 @@
 # blocking error and Claude sees the diagnostic. Exits 0 silently on
 # non-git or off-main commands.
 #
-# Input (stdin): the tool-use JSON from Claude Code; we need
+# Input (stdin): the tool-use JSON from Claude Code or Codex; we need
 # .tool_input.command.
 
 set -u
@@ -76,11 +76,18 @@ if ! printf '%s' "$command" | strip_heredocs | grep -Eq "$git_write_verb"; then
   exit 0
 fi
 
-cd "${CLAUDE_PROJECT_DIR:-.}" || exit 0
+# Claude Code exports CLAUDE_PROJECT_DIR; Codex does not, so fall back to
+# the repo holding the session's cwd (both clients send .cwd).
+project_dir=${CLAUDE_PROJECT_DIR:-}
+if [ -z "$project_dir" ]; then
+  cwd=$(printf '%s' "$input" | jq -r '.cwd // empty')
+  project_dir=$(git -C "${cwd:-.}" rev-parse --show-toplevel 2>/dev/null || echo .)
+fi
+cd "$project_dir" || exit 0
 
 branch=$(git branch --show-current 2>/dev/null || echo "")
 if [ "$branch" = "main" ]; then
-  printf '[claude hook] Refusing `%s` on main.\n' "$command" >&2
+  printf '[markgate hook] Refusing `%s` on main.\n' "$command" >&2
   printf 'Create or switch to a feature branch first (e.g. git checkout -b docs/short-name).\n' >&2
   exit 2
 fi

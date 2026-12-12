@@ -38,6 +38,21 @@ jobs:
       - name: build
         run: go build ./...
 
+  # The agent harness: the Claude / Codex wiring and the hook gates. The
+  # guard is a safety gate, so its matrix runs here rather than only when
+  # someone remembers to run it after touching the hook.
+  harness:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - name: Claude / Codex parity
+        run: bash .claude/scripts/agent-parity.sh
+      - name: guard-main-branch matrix
+        run: bash .claude/hooks/guard-main-branch.test.sh
+      - name: dogfood hooks matrix
+        run: bash .claude/hooks/dogfood-hooks.test.sh
+
   reviewdog:
     runs-on: ubuntu-latest
     permissions:
