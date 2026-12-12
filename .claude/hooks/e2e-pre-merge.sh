@@ -58,6 +58,11 @@ for re in \
   ${gh_aliases:+"${gh_prog}${gh_opts}${S}+(${gh_aliases#|})${CS_END}"}; do
   if printf '%s' "$views" | cmd_match "$re"; then match=1; break; fi
 done
+# A GraphQL query spans lines; look at the command as one line for it.
+if [ -z "$match" ] && printf '%s' "$views" | tr '\n' ' ' |
+    cmd_match "${gh_prog}${gh_opts}${S}+api${CS_END}.*mergePullRequest"; then
+  match=1
+fi
 [ -n "$match" ] || exit 0
 
 # Claude Code exports CLAUDE_PROJECT_DIR; Codex does not, so fall back to
@@ -77,28 +82,33 @@ go run ./cmd/markgate run hook-e2e-pre-merge -- \
   bash .claude/scripts/e2e.sh 1>&2 &
 run=$!
 set +m
-# The watchdog fires once, after the budget: TERM to the run's process
-# group, then KILL after a short grace so a run that ignores TERM still
-# ends; then it exits. While it is still alive the run finished in time.
-( sleep "$budget" & s=$!
-  trap 'kill "$s" 2>/dev/null; exit 0' TERM
+# The watchdog fires once, after the budget: it records that it fired,
+# sends TERM to the run's process group, then KILL after a short grace
+# so a run that ignores TERM still ends. Its stdio is detached so a
+# leftover sleep cannot hold the client's pipe open.
+fired=$(mktemp -d "${TMPDIR:-/tmp}/markgate-e2e-wd.XXXXXX")
+( trap 'kill "$s" 2>/dev/null; exit 0' TERM
+  sleep "$budget" & s=$!
   wait "$s"
   trap - TERM
+  : > "$fired/fired"
   kill -TERM -- "-$run" 2>/dev/null
   sleep 3
-  kill -KILL -- "-$run" 2>/dev/null ) &
+  kill -KILL -- "-$run" 2>/dev/null ) </dev/null >/dev/null 2>&1 &
 watchdog=$!
 # The run is in its own process group, so a client that kills this hook
 # (a cancel) would leave it running unbounded; take it down too.
-trap 'kill -TERM -- "-$run" "$watchdog" 2>/dev/null; exit 2' INT TERM HUP
+trap 'kill -TERM -- "-$run" "$watchdog" 2>/dev/null; rm -rf "$fired"; exit 2' INT TERM HUP
 wait "$run"
 rc=$?
-if kill "$watchdog" 2>/dev/null; then
-  wait "$watchdog" 2>/dev/null
-else
+kill "$watchdog" 2>/dev/null
+if [ -e "$fired/fired" ]; then
+  kill -KILL -- "-$run" 2>/dev/null
+  rm -rf "$fired"
   printf '\n[markgate hook] E2E suite did not finish within %ss before `%s`; refusing the merge.\n' "$budget" "$command" >&2
   exit 2
 fi
+rm -rf "$fired"
 if [ "$rc" != 0 ]; then
   printf '\n[markgate hook] E2E suite failed before `%s`. ' "$command" >&2
   printf 'Fix the failures above (or rerun the e2e skill) before merging.\n' >&2

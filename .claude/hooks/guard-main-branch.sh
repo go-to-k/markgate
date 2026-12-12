@@ -89,7 +89,7 @@ aliases=$(git config --get-regexp '^alias\.' 2>/dev/null | awk -v v="^(${verbs})
         # Quoted words cannot be split here like git splits them; count
         # the alias if any word in it is a verb or another alias.
         if (e ~ /["\047\\]/) {
-          q = e; gsub(/["\047\\]/, " ", q); m = split(q, qw, /[ \t]+/)
+          q = e; gsub(/["\047\\]/, "", q); m = split(q, qw, /[ \t]+/)
           for (k = 1; k <= m; k++) if (qw[k] ~ v || (qw[k] in ex && qw[k] != names[i])) hit = 1
           if (hit) break
         }
@@ -121,6 +121,9 @@ deny=(
   # an alias defined inline for this one call
   "${git_prog}${git_opts}${S}+(-c${S}*|--config-env(=|${S}+))[\"']?alias\."
   "GIT_CONFIG_(PARAMETERS|KEY_[0-9]+)=.*alias\."
+  # an alias for a verb defined in this same command: `git config
+  # alias.ship push && git ship` (the lookup above ran before it exists)
+  "${git_prog}${git_opts}${S}+config${CS_END}[^;&|]*alias\.[A-Za-z0-9-]+[=[:space:]_]+[\"']?(!|-|(${verbs})${CS_END})"
   # a program that is itself an expansion (`$GIT commit`), then a verb
   "${CS_DYN_PROG}[^;&|]*${CS_B}(${verbs})${CS_END}"
 )

@@ -27,8 +27,10 @@
 #        execute a body or a file written from one (a shell, eval,
 #        source, an interpreter, a path in command position, ...).
 #        `bash <<EOF` and `cat > x <<EOF ...; ./x` are both real runs.
-# 3. Emits every surviving line twice: as written, and with all quote
-#    and backslash characters deleted. The second copy is what the
+# 3. Emits every surviving line as written, with all quote and
+#    backslash characters deleted, and as shell words (blanks inside
+#    quotes turned into `_`), each also with redirections removed
+#    (`git 2>&1 commit`). The quote-free copy is what the
 #    shell's quote removal produces for `g"it" 'commit'`, `\git`,
 #    `git "commit"`; the first keeps quoted option values with spaces
 #    (`git -C "my dir" commit`) intact.
@@ -50,9 +52,9 @@ cmd_views() {
     # "bash" or "script" does not count. Wrappers (env, xargs, sudo, ...)
     # run whatever follows them, so they count too.
     function keep_line(l) {
-      if (l ~ /(^|[;&|(`{!]|(^|[^[:alnum:]_.-])(if|then|else|elif|do|while|until|time)[[:space:]])[[:space:]]*([A-Za-z_][A-Za-z0-9_]*=[^[:space:]]*[[:space:]]+)*(sh|bash|zsh|dash|ksh|mksh|fish|csh|tcsh|eval|source|exec|command|builtin|env|time|nice|nohup|timeout|xargs|parallel|watch|ssh|python[0-9.]*|node|deno|bun|npm|npx|pnpm|yarn|perl|ruby|php|make|gmake|just|task|go|cargo|rake|gradle|mvn|osascript|expect|script|su|sudo|doas|docker|podman|kubectl)([^[:alnum:]_.-]|$)/) return 1
-      if (l ~ /(^|[;&|(`{!]|(^|[^[:alnum:]_.-])(if|then|else|elif|do|while|until|time)[[:space:]])[[:space:]]*([A-Za-z_][A-Za-z0-9_]*=[^[:space:]]*[[:space:]]+)*[^[:space:];&|()<>]*\//) return 1
-      if (l ~ /(^|[;&|(`{!]|(^|[^[:alnum:]_.-])(if|then|else|elif|do|while|until|time)[[:space:]])[[:space:]]*\.[[:space:]]/) return 1
+      if (l ~ /(^|[;&|()`{!]|(^|[^[:alnum:]_.-])(if|then|else|elif|do|while|until|time|coproc)[[:space:]])[[:space:]]*([A-Za-z_][A-Za-z0-9_]*=[^[:space:]]*[[:space:]]+)*(sh|bash|zsh|dash|ksh|mksh|fish|csh|tcsh|eval|source|exec|command|builtin|env|time|nice|nohup|timeout|xargs|parallel|watch|ssh|python[0-9.]*|node|deno|bun|npm|npx|pnpm|yarn|perl|ruby|php|make|gmake|just|task|go|cargo|rake|gradle|mvn|osascript|expect|script|su|sudo|doas|docker|podman|kubectl)([^[:alnum:]_.-]|$)/) return 1
+      if (l ~ /(^|[;&|()`{!]|(^|[^[:alnum:]_.-])(if|then|else|elif|do|while|until|time|coproc)[[:space:]])[[:space:]]*([A-Za-z_][A-Za-z0-9_]*=[^[:space:]]*[[:space:]]+)*[^[:space:];&|()<>]*\//) return 1
+      if (l ~ /(^|[;&|()`{!]|(^|[^[:alnum:]_.-])(if|then|else|elif|do|while|until|time|coproc)[[:space:]])[[:space:]]*\.[[:space:]]/) return 1
       return 0
     }
     # Scans one non-body line, carrying quote / substitution state across
@@ -124,14 +126,17 @@ cmd_views() {
       if (odd && !(inbody && dquoted[cur])) { held = substr($0, 1, length($0) - 1); next }
       line[++nl] = $0
       if (cur <= nd && nd > 0 && inbody) {
-        body[nl] = 1
+        body[nl] = 1; hd[nl] = hdbase + cur
         # Without a quoted delimiter the shell still expands $( ) and
         # backticks inside the body, so those lines run.
-        if (!dquoted[cur] && ($0 ~ /\$\(/ || $0 ~ /`/)) live[nl] = 1
+        # Without a quoted delimiter the shell still expands $( ) and
+        # backticks inside the body, and a substitution can span lines,
+        # so such a body is analyzed whole.
+        if (!dquoted[cur] && ($0 ~ /\$\(/ || $0 ~ /`/)) livehd[hdbase + cur] = 1
         t = $0; sub(/^[[:space:]]+/, "", t); sub(/[[:space:]]+$/, "", t)
         if (t == delim[cur]) {
           cur++
-          if (cur > nd) { inbody = 0; nd = 0 }
+          if (cur > nd) { inbody = 0; hdbase += nd; nd = 0 }
         }
         next
       }
@@ -146,16 +151,45 @@ cmd_views() {
           if (body[i]) continue
           # Judge the line both as written and after quote removal, so
           # a quoted program name (`"bash" <<EOF`) still counts.
+          # And with redirections removed: `<<EOF bash` runs bash.
           u = line[i]; gsub(/["\047\\]/, "", u)
-          if (keep_line(u)) keep = 1
-          if (keep_line(line[i])) keep = 1
+          r = line[i]; gsub(/[0-9]*(&>>?|[<>]+&?)[[:space:]]*[^[:space:];&|()<>]*/, " ", r)
+          if (keep_line(u) || keep_line(line[i]) || keep_line(r)) keep = 1
         }
       }
-      for (i = 1; i <= nl; i++) if (keep || !body[i] || live[i]) print line[i]
+      for (i = 1; i <= nl; i++) if (keep || !body[i] || livehd[hd[i]]) print line[i]
     }
   ')
-  printf '%s\n' "$text"
-  printf '%s\n' "$text" | tr -d "\"'\\\\"
+  # A body that is kept may be run by a shell that joins continuations
+  # even where the outer one did not (a quoted-delimiter body), so
+  # join again over the kept text.
+  text=$(printf '%s\n' "$text" | awk '
+    { if (held != "") { $0 = held $0; held = "" }
+      if (match($0, /\\+$/) && RLENGTH % 2 == 1) { held = substr($0, 1, length($0) - 1); next }
+      print }
+    END { if (held != "") print held }')
+  {
+    # as written
+    printf '%s\n' "$text"
+    # quotes and backslashes deleted: `g"it" 'commit'`, `bash -c "git commit"`
+    printf '%s\n' "$text" | tr -d "\"'\\\\"
+    # shell words: blanks inside quotes become `_` first, so a quoted
+    # value keeps its word boundaries (`-c 'a=b c' "commit"` -> `-c
+    # a=b_c commit`)
+    printf '%s\n' "$text" | awk '{
+      out = ""; q = ""
+      for (i = 1; i <= length($0); i++) {
+        c = substr($0, i, 1)
+        if (q == "" && c == "\\") { out = out (substr($0, i + 1, 1) ~ /[ \t]/ ? "_" : substr($0, i + 1, 1)); i++; continue }
+        if (q == "" && (c == "\047" || c == "\"")) { q = c; continue }
+        if (q != "" && c == q) { q = ""; continue }
+        if (q != "" && (c == " " || c == "\t")) { out = out "_"; continue }
+        out = out c
+      }
+      print out }'
+  } | awk '{ print }
+    # each of those again with redirections removed: `git 2>&1 commit`
+    { r = $0; gsub(/[0-9]*(&>>?|[<>]+&?)[[:space:]]*[^[:space:];&|()<>]*/, " ", r); if (r != $0) print r }'
 }
 
 # cmd_match <ERE> -- true if the ERE matches any line of the views of the
@@ -174,12 +208,12 @@ CS_P_PREFIX='([^[:space:];&|()`<>"'"'"']*/)?'
 CS_X='("([^"\\]|\\.)*"|'"'"'[^'"'"']*'"'"'|\\.|[$<]\(([^()]|\([^()]*\))*\)|[^[:space:];&|()<>"'"'"'\\])+'
 # An option whose value holds a substitution X could not take apart
 # (nested deeper than one level): the words after it are unknowable.
-CS_OPAQUE_OPT='[[:space:]]+-[^[:space:]]*([[:space:]]+)?[^[:space:]]*([$<]\(|`)'
+CS_OPAQUE_OPT='[[:space:]]+-[^[:space:]]*([[:space:]]+)?[^[:space:]]*([$<]\([^)]*[$<]\(|`)'
 # End of a verb word: a blank, a separator, a quote, a backtick, or EOL.
 CS_END='([[:space:];&|()<>`"'"'"']|$)'
 # Command position: the start of a simple command, after any VAR=value
 # prefixes and a few transparent wrappers.
-CS_CMDPOS='(^|[;&|(`{!]|(^|[^[:alnum:]_.-])(if|then|else|elif|do|while|until|time)[[:space:]]|[[:space:]](command|builtin|exec|env|nohup|nice|sudo|doas|xargs))[[:space:]]*([A-Za-z_][A-Za-z0-9_]*=[^[:space:]]*[[:space:]]+)*'
+CS_CMDPOS='(^|[;&|()`{!]|(^|[^[:alnum:]_.-])(if|then|else|elif|do|while|until|time|coproc)[[:space:]]|[[:space:]](command|builtin|exec|env|nohup|nice|sudo|doas|xargs))[[:space:]]*([A-Za-z_][A-Za-z0-9_]*=[^[:space:]]*[[:space:]]+)*'
 # A command-position word holding an expansion (`$GIT`, `"$(which git)"`,
 # `g$'i't`): the program it runs is unknowable here.
 CS_DYN_PROG="${CS_CMDPOS}"'[^[:space:];&|<>]*[$`]'

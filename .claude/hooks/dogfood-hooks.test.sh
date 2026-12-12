@@ -113,6 +113,10 @@ MERGES=(
   "gh -R \$(a \$(b \$(c))) pr $M 5"
   "gh \$sub $M 5"
   "gh pr \$verb 5"
+  "gh pr 2>&1 $M 101"
+  "gh api graphql -f query='mutation(\$id: ID!) {${NL}  ${M}PullRequest(input: {pullRequestId: \$id}) {${NL}    clientMutationId${NL}  }${NL}}' -f id=x"
+  "cat <<EOF${NL}\$(${NL}gh pr $M 101${NL})${NL}EOF"
+  "<<'EOF' bash${NL}gh pr $M 101${NL}EOF"
   "gh -R o/r pr \"\$v\" 5"
   "/opt/homebrew/bin/gh pr $M 5"
   "GH_TOKEN=x gh pr $M 5"
@@ -173,6 +177,24 @@ alive=no
 [ -n "$child" ] && kill -0 "$child" 2>/dev/null && { alive=yes; kill -KILL "$child"; }
 record "TERM-ignoring run: exit 2 within 10s, run killed" "2 fast no" \
   "$rc $([ "$took" -le 10 ] && echo fast || echo "slow(${took}s)") $alive"
+
+# A run that exits 0 on TERM after the budget is still a refusal: the
+# budget was spent, the suite did not pass in it.
+cat > "$SANDBOX/bin/go-term0" <<'STUB'
+#!/bin/sh
+trap 'exit 0' TERM
+sleep 30 &
+wait
+STUB
+chmod +x "$SANDBOX/bin/go-term0"
+mkdir -p "$SANDBOX/bin2"; ln -sf "$SANDBOX/bin/go-term0" "$SANDBOX/bin2/go"
+start=$(date +%s)
+bash_cmd "gh pr $M 5" | PATH="$SANDBOX/bin2:$PATH" MARKGATE_E2E_BUDGET_SEC=1 CLAUDE_PROJECT_DIR="$REPO" \
+  bash "$HOOKS/e2e-pre-merge.sh" >/dev/null 2>&1
+rc=$?
+took=$(( $(date +%s) - start ))
+record "run exits 0 on TERM after the budget: still exit 2, fast" "2 fast" \
+  "$rc $([ "$took" -le 10 ] && echo fast || echo "slow(${took}s)")"
 
 # A client that cancels the hook must not leave the run behind, since it
 # sits in its own process group.
