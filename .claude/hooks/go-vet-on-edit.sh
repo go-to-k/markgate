@@ -22,7 +22,7 @@ input=$(cat)
 file=$(printf '%s' "$input" | jq -r '
   .tool_input.file_path // empty,
   (.tool_input.command // "" | strings | split("\n")[]
-    | capture("^\\*\\*\\* (?:(?:Update|Add|Delete) File|Move to): (?<p>.*)$").p
+    | capture("^\\s*\\*\\*\\* (?:(?:Update|Add|Delete) File|Move to):\\s*(?<p>.*)$").p
     | sub("\\s+$"; ""))
 ' 2>/dev/null | grep -m1 '\.go$')
 [ -n "$file" ] || exit 0

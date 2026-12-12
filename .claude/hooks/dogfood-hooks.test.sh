@@ -80,6 +80,7 @@ run_case "add .go after a non-.go file" go-vet-on-edit.sh ran \
   "$(codex_patch "${P}*** Update File: README.md"$'\n@@\n-a\n+b\n'"*** Add File: internal/y.go"$'\n+package y\n'"$E")" codex
 run_case "delete .go"   go-vet-on-edit.sh ran  "$(codex_patch "${P}*** Delete File: internal/x.go"$'\n'"$E")" codex
 run_case "rename to .go" go-vet-on-edit.sh ran "$(codex_patch "${P}*** Update File: notes.txt"$'\n'"*** Move to: internal/z.go"$'\n'"$E")" codex
+run_case "indented header, tab after colon" go-vet-on-edit.sh ran "$(codex_patch "${P}  *** Update File:"$'\t'"internal/x.go"$'\n'"$E")" codex
 run_case "non-.go patch" go-vet-on-edit.sh skip "$(codex_patch "${P}*** Update File: README.md"$'\n@@\n-a.go\n+b.go\n'"$E")" codex
 
 echo "=== e2e-pre-merge.sh ==="
