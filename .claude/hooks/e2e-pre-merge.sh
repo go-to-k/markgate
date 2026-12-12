@@ -7,10 +7,20 @@
 # E2E pass. The marker key is `hook-e2e-pre-merge`, scoped under
 # `.git/markgate/` (default state-dir, git-ignored).
 #
-# Triggers on Bash invocations whose command starts with `gh pr merge`.
-# On test failure, prints a summary to stderr and exits 2 so Claude
-# Code surfaces it as blocking feedback. On unmatched commands or a
-# clean E2E (incl. cached skip), exits 0 silently.
+# Triggers on Bash invocations that run `gh pr merge` anywhere in the
+# command (also `gh -R o/r pr merge`, a gh alias for it, and `gh api` on
+# a pull's merge endpoint), with the same normalization as
+# guard-main-branch.sh (lib/command-scan.sh). On test failure, or when
+# the run exceeds its time budget, prints a summary to stderr and exits
+# 2 so the client surfaces it as blocking feedback. On unmatched
+# commands or a clean E2E (incl. cached skip), exits 0 silently.
+#
+# Time budget: a client that times a hook out lets the tool call
+# through (Codex documents this for PreToolUse; Claude Code treats a
+# timeout as a non-blocking error), so a run must never reach the hook
+# timeout. Both configs set it explicitly to 600s; the E2E run is
+# killed at MARKGATE_E2E_BUDGET_SEC (default 300s, a full run takes
+# ~25s) and the merge is refused instead.
 #
 # Input (stdin): the tool-use JSON from Claude Code or Codex; we need
 # .tool_input.command.
@@ -19,10 +29,33 @@ set -u
 input=$(cat)
 command=$(printf '%s' "$input" | jq -r '.tool_input.command // empty')
 
-case "$command" in
-  "gh pr merge"*) ;;
-  *) exit 0 ;;
-esac
+# shellcheck source=lib/command-scan.sh
+. "$(dirname "${BASH_SOURCE[0]}")/lib/command-scan.sh"
+
+views=$(printf '%s' "$command" | cmd_views)
+if ! printf '%s' "$views" | cmd_match "gh|${CS_DYN_PROG}"; then
+  exit 0
+fi
+
+S=$CS_S
+X=$CS_X
+gh_prog="${CS_B}${CS_P_PREFIX}gh"
+# Flags gh accepts before or between `pr` and `merge`; only -R/--repo
+# takes a separate value there.
+gh_opts="(${S}+(-R${S}*${X}|--repo(=${X}|${S}+${X})|--?[A-Za-z][A-Za-z0-9-]*(=${X})?))*"
+pr_merge="pr${gh_opts}${S}+merge${CS_END}"
+# A gh alias whose expansion is `pr merge ...` or a shell command.
+gh_aliases=$(gh alias list 2>/dev/null | awk -F': ' '
+  $1 ~ /^[A-Za-z0-9_-]+$/ && ($2 ~ /^!/ || $2 ~ /(^|[[:space:]])pr[[:space:]]+(.*[[:space:]])?merge([[:space:]]|$)/) { printf "|%s", $1 }')
+match=
+for re in \
+  "${gh_prog}${gh_opts}${S}+${pr_merge}" \
+  "${gh_prog}${gh_opts}${S}+api${CS_END}.*(pulls/[^[:space:]]*/merge|mergePullRequest)" \
+  "${CS_DYN_PROG}.*${CS_B}${pr_merge}" \
+  ${gh_aliases:+"${gh_prog}${gh_opts}${S}+(${gh_aliases#|})${CS_END}"}; do
+  if printf '%s' "$views" | cmd_match "$re"; then match=1; break; fi
+done
+[ -n "$match" ] || exit 0
 
 # Claude Code exports CLAUDE_PROJECT_DIR; Codex does not, so fall back to
 # the repo holding the session's cwd (both clients send .cwd).
@@ -33,8 +66,30 @@ if [ -z "$project_dir" ]; then
 fi
 cd "$project_dir" || exit 0
 
-if ! go run ./cmd/markgate run hook-e2e-pre-merge -- \
-     bash .claude/scripts/e2e.sh 1>&2; then
+budget=${MARKGATE_E2E_BUDGET_SEC:-300}
+# Job control gives the run its own process group, so the watchdog can
+# stop `go run`, markgate and e2e.sh together.
+set -m
+go run ./cmd/markgate run hook-e2e-pre-merge -- \
+  bash .claude/scripts/e2e.sh 1>&2 &
+run=$!
+set +m
+# The watchdog fires once, after the budget, and then exits; while it is
+# still alive the run finished in time. Its own sleep is killed with it.
+( sleep "$budget" & s=$!
+  trap 'kill "$s" 2>/dev/null; exit 0' TERM
+  wait "$s"
+  kill -TERM -- "-$run" 2>/dev/null ) &
+watchdog=$!
+wait "$run"
+rc=$?
+if kill "$watchdog" 2>/dev/null; then
+  wait "$watchdog" 2>/dev/null
+else
+  printf '\n[markgate hook] E2E suite did not finish within %ss before `%s`; refusing the merge.\n' "$budget" "$command" >&2
+  exit 2
+fi
+if [ "$rc" != 0 ]; then
   printf '\n[markgate hook] E2E suite failed before `%s`. ' "$command" >&2
   printf 'Fix the failures above (or rerun the e2e skill) before merging.\n' >&2
   exit 2

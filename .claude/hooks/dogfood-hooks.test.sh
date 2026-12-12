@@ -23,6 +23,13 @@ git -C "$REPO" init -q -b feat
 cat > "$SANDBOX/bin/go" <<'STUB'
 #!/bin/sh
 pwd -P > "$GO_CWD_FILE"
+if [ -n "${GO_STUB_SLEEP:-}" ]; then
+  # A run that outlives the hook's budget; its pid shows whether the
+  # watchdog stopped it (and its process group) or left it running.
+  sleep "$GO_STUB_SLEEP" &
+  echo $! > "$GO_CHILD_PID_FILE"
+  wait
+fi
 exit 1
 STUB
 chmod +x "$SANDBOX/bin/go"
@@ -84,9 +91,67 @@ run_case "indented header, tab after colon" go-vet-on-edit.sh ran "$(codex_patch
 run_case "non-.go patch" go-vet-on-edit.sh skip "$(codex_patch "${P}*** Update File: README.md"$'\n@@\n-a.go\n+b.go\n'"$E")" codex
 
 echo "=== e2e-pre-merge.sh ==="
+# Same class as guard-main-branch.sh (#80, #100): `gh pr merge` anywhere
+# in the command, in any spelling the shell runs, reaches the gate.
+# The verb is assembled so this file does not trip the hook it tests.
+M="mer""ge"
+NL=$'\n'
+MERGES=(
+  "gh pr $M 5 --squash"
+  "cd sub && gh pr $M 5"
+  "git push && gh pr $M 5 --squash --delete-branch"
+  "true; gh pr $M"
+  "gh${TAB:=$'\t'}pr${TAB}$M 5"
+  "gh \\${NL}  pr $M 5"
+  "gh -R o/r pr $M 5"
+  "gh pr -R o/r $M 5"
+  "gh pr --repo=o/r $M 5"
+  "gh pr --repo 'o/r' $M 5"
+  "/opt/homebrew/bin/gh pr $M 5"
+  "GH_TOKEN=x gh pr $M 5"
+  "env GH_REPO=o/r gh pr $M 5"
+  "\"gh\" pr \"$M\" 5"
+  "bash -c 'gh pr $M 5'"
+  "x=\$(gh pr $M 5)"
+  "grep -q . <<< \"\$x\"${NL}gh pr $M 5"
+  "echo \$((1<<2))${NL}gh pr $M 5"
+  "\$GH pr $M 5"
+  "gh api -X PUT repos/o/r/pulls/5/$M"
+  "gh api graphql -f query='mutation { ${M}PullRequest(input: {}) { clientMutationId } }'"
+)
+SKIPS=(
+  "gh pr view 5"
+  "gh pr list --search $M"
+  "cat > notes.md <<'EOF'${NL}gh pr $M 5${NL}EOF"
+  "git $M main"
+  "mygh pr $M 5"
+)
 for client in claude codex; do
-  run_case "gh pr merge" e2e-pre-merge.sh ran  "$(bash_cmd 'gh pr merge 5 --squash')" "$client"
-  run_case "gh pr view"  e2e-pre-merge.sh skip "$(bash_cmd 'gh pr view 5')"          "$client"
+  for c in "${MERGES[@]}"; do run_case "runs: ${c//$NL/\\n}" e2e-pre-merge.sh ran  "$(bash_cmd "$c")" "$client"; done
+  for c in "${SKIPS[@]}";  do run_case "skips: ${c//$NL/\\n}" e2e-pre-merge.sh skip "$(bash_cmd "$c")" "$client"; done
+done
+
+echo "=== e2e-pre-merge.sh: a run past its budget refuses, never hangs ==="
+# A client that times the hook out lets the merge through, so the hook
+# must give up first, refuse, and leave nothing running.
+export GO_CHILD_PID_FILE="$SANDBOX/go-child"
+for client in claude codex; do
+  rm -f "$GO_CHILD_PID_FILE"
+  start=$(date +%s)
+  if [ "$client" = claude ]; then
+    bash_cmd "gh pr $M 5" | GO_STUB_SLEEP=60 MARKGATE_E2E_BUDGET_SEC=2 CLAUDE_PROJECT_DIR="$REPO" \
+      bash "$HOOKS/e2e-pre-merge.sh" >/dev/null 2>&1
+  else
+    (cd / && bash_cmd "gh pr $M 5" | GO_STUB_SLEEP=60 MARKGATE_E2E_BUDGET_SEC=2 \
+      env -u CLAUDE_PROJECT_DIR AGENT_CLIENT=codex bash "$HOOKS/e2e-pre-merge.sh" >/dev/null 2>&1)
+  fi
+  rc=$?
+  took=$(( $(date +%s) - start ))
+  child=$(cat "$GO_CHILD_PID_FILE" 2>/dev/null)
+  alive=no
+  [ -n "$child" ] && kill -0 "$child" 2>/dev/null && { alive=yes; kill "$child"; }
+  record "$client: over budget -> exit 2 within 10s, run stopped" "2 fast no" \
+    "$rc $([ "$took" -le 10 ] && echo fast || echo "slow(${took}s)") $alive"
 done
 
 echo

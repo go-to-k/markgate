@@ -1,0 +1,169 @@
+# Shared by the PreToolUse hooks that gate a shell command by what it
+# runs (guard-main-branch.sh, e2e-pre-merge.sh). Sourced, not executed.
+#
+# The hooks do not parse shell; they pattern-match the command text.
+# That is only safe if every way of reaching the same pattern is either
+# normalized away here or refused, so this file owns the whole
+# mechanism and the hooks only supply patterns:
+#
+#   cmd_views   turns the raw command into the text the patterns run on
+#   cmd_match   runs one ERE against it, case-insensitively
+#
+# Direction of every ambiguity: towards a match (fail closed). A false
+# positive costs one rephrased command; a miss puts a commit on main.
+#
+# What cmd_views does, and why:
+#
+# 1. Joins backslash-newline continuations, so `git \<NL> commit` is
+#    one line again (grep is line-oriented; the shell is not).
+# 2. Removes heredoc BODIES -- data the outer shell never executes, so
+#    writing a script that merely contains `git commit` (#81) is not
+#    mistaken for running one. The opener is found by a quote-, `$(`-,
+#    backtick- and arithmetic-aware scan, so `<<<` here-strings,
+#    `"<<X"`, `'<<X'` and `$((1<<n))` are not openers (#99). Bodies are
+#    kept (analyzed) when:
+#      - any heredoc never meets its closing delimiter line, or
+#      - the command, outside the bodies, invokes anything that could
+#        execute a body or a file written from one (a shell, eval,
+#        source, an interpreter, a path in command position, ...).
+#        `bash <<EOF` and `cat > x <<EOF ...; ./x` are both real runs.
+# 3. Emits every surviving line twice: as written, and with all quote
+#    and backslash characters deleted. The second copy is what the
+#    shell's quote removal produces for `g"it" 'commit'`, `\git`,
+#    `git "commit"`; the first keeps quoted option values with spaces
+#    (`git -C "my dir" commit`) intact.
+#
+# Out of reach by design (documented in AGENTS.md): commands assembled
+# at run time (eval of decoded text, a script file on disk), shell
+# aliases/functions from the user's profile, and git config read from a
+# file named by an environment variable.
+
+cmd_views() {
+  local text
+  text=$(awk '
+    # 1. join continuations: a line ending in an odd number of backslashes
+    {
+      if (held != "") { $0 = held $0; held = "" }
+      n = match($0, /\\+$/)
+      if (n && RLENGTH % 2 == 1) { held = substr($0, 1, length($0) - 1); next }
+      print
+    }
+    END { if (held != "") print held }
+  ' | awk '
+    function push(k) { st[++sp] = k; ad[sp] = 0 }
+    function pop() { if (sp > 0) sp-- }
+    function isblank(ch) { return ch == " " || ch == "\t" }
+    function ismeta(ch) { return ch == ";" || ch == "&" || ch == "|" || ch == "(" || ch == ")" || ch == "<" || ch == ">" }
+    # Scans one non-body line, carrying quote / substitution state across
+    # lines, and queues the delimiter of every heredoc opener on it.
+    function scan(line,    i, n, c, two, three, j, d, q, prev) {
+      n = length(line)
+      i = 1
+      while (i <= n) {
+        c = substr(line, i, 1); two = substr(line, i, 2); three = substr(line, i, 3)
+        k = (sp > 0) ? st[sp] : "top"
+        if (k == "sq") { if (c == "\047") pop(); i++; continue }
+        if (k == "arith") {
+          if (c == "(") ad[sp]++
+          else if (c == ")") { ad[sp]--; if (ad[sp] <= 0) pop() }
+          i++; continue
+        }
+        if (k == "dq") {
+          if (c == "\\") { i += 2; continue }
+          if (c == "\"") { pop(); i++; continue }
+          if (three == "$((") { push("arith"); ad[sp] = 2; i += 3; continue }
+          if (two == "$(") { push("sub"); i += 2; continue }
+          if (c == "`") { push("bq"); i++; continue }
+          i++; continue
+        }
+        # unquoted: top level, $( ... ), ( ... ), ` ... `
+        if (c == "\\") { i += 2; continue }
+        if (c == "\047") { push("sq"); i++; continue }
+        if (c == "\"") { push("dq"); i++; continue }
+        if (c == "`") { if (k == "bq") pop(); else push("bq"); i++; continue }
+        if (three == "$((") { push("arith"); ad[sp] = 2; i += 3; continue }
+        if (two == "((") { push("arith"); ad[sp] = 2; i += 2; continue }
+        if (two == "$(") { push("sub"); i += 2; continue }
+        if (c == "(") { push("sub"); i++; continue }
+        if (c == ")") { if (k == "sub") pop(); i++; continue }
+        if (c == "#") {
+          prev = (i == 1) ? " " : substr(line, i - 1, 1)
+          if (isblank(prev) || ismeta(prev)) return
+          i++; continue
+        }
+        if (three == "<<<") { i += 3; continue }
+        if (two == "<<") {
+          j = i + 2
+          if (substr(line, j, 1) == "-") j++
+          while (j <= n && isblank(substr(line, j, 1))) j++
+          d = ""
+          while (j <= n) {
+            c = substr(line, j, 1)
+            if (isblank(c) || ismeta(c)) break
+            if (c == "\\") { d = d substr(line, j + 1, 1); j += 2; continue }
+            if (c == "\047" || c == "\"") {
+              q = c; j++
+              while (j <= n && substr(line, j, 1) != q) { d = d substr(line, j, 1); j++ }
+              j++; continue
+            }
+            d = d c; j++
+          }
+          if (d != "") delim[++nd] = d
+          i = j; continue
+        }
+        i++
+      }
+    }
+    {
+      line[++nl] = $0
+      if (cur <= nd && nd > 0 && inbody) {
+        body[nl] = 1
+        t = $0; sub(/^[[:space:]]+/, "", t); sub(/[[:space:]]+$/, "", t)
+        if (t == delim[cur]) {
+          cur++
+          if (cur > nd) { inbody = 0; nd = 0 }
+        }
+        next
+      }
+      scan($0)
+      if (nd > 0) { inbody = 1; cur = 1 }
+    }
+    END {
+      keep = inbody   # an unterminated heredoc: strip nothing
+      if (!keep) {
+        for (i = 1; i <= nl; i++) {
+          if (body[i]) continue
+          if (line[i] ~ /(^|[^[:alnum:]_.-])(sh|bash|zsh|dash|ksh|mksh|fish|csh|tcsh|eval|source|exec|xargs|parallel|ssh|python[0-9.]*|node|deno|bun|perl|ruby|php|osascript|expect|script|su|sudo|doas|docker|podman|kubectl)([^[:alnum:]_.-]|$)/) keep = 1
+          if (line[i] ~ /(^|[;&|(`{!])[[:space:]]*([A-Za-z_][A-Za-z0-9_]*=[^[:space:]]*[[:space:]]+)*[^[:space:];&|()<>]*\//) keep = 1
+          if (line[i] ~ /(^|[;&|(`{!])[[:space:]]*\.[[:space:]]/) keep = 1
+        }
+      }
+      for (i = 1; i <= nl; i++) if (keep || !body[i]) print line[i]
+    }
+  ')
+  printf '%s\n' "$text"
+  printf '%s\n' "$text" | tr -d "\"'\\\\"
+}
+
+# cmd_match <ERE> -- true if the ERE matches any line of the views of the
+# command on stdin. Case-insensitive: macOS resolves `GIT` to git.
+cmd_match() {
+  grep -iEq -- "$1"
+}
+
+# Building blocks for the hooks' patterns. S = one blank; B = what may
+# stand left of a program name (start, a blank, a separator, a quote,
+# `$(`, a backtick, a brace); P_PREFIX = an optional directory, so
+# `/usr/bin/git` counts; X = one shell word with its quoting intact.
+CS_S='[[:space:]]'
+CS_B='(^|[[:space:];&|()`{}!<>"'"'"'])'
+CS_P_PREFIX='([^[:space:];&|()`<>"'"'"']*/)?'
+CS_X='("([^"\\]|\\.)*"|'"'"'[^'"'"']*'"'"'|\\.|[^[:space:];&|()<>"'"'"'\\])+'
+# End of a verb word: a blank, a separator, a quote, a backtick, or EOL.
+CS_END='([[:space:];&|()<>`"'"'"']|$)'
+# Command position: the start of a simple command, after any VAR=value
+# prefixes and a few transparent wrappers.
+CS_CMDPOS='(^|[;&|(`{!]|[[:space:]](command|builtin|exec|env|nohup|nice|time|sudo|doas|xargs))[[:space:]]*([A-Za-z_][A-Za-z0-9_]*=[^[:space:]]*[[:space:]]+)*'
+# A command-position word holding an expansion (`$GIT`, `"$(which git)"`,
+# `g$'i't`): the program it runs is unknowable here.
+CS_DYN_PROG="${CS_CMDPOS}"'[^[:space:];&|<>]*[$`]'
