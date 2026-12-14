@@ -1,5 +1,15 @@
 # Changelog
 
+## [v0.4.6](https://github.com/go-to-k/markgate/compare/v0.4.5...v0.4.6) - 2026-12-14
+
+- ci: run releases in a protected environment and pin actions to SHAs by @go-to-k in https://github.com/go-to-k/markgate/pull/92
+- ci: mint the homebrew-tap token from a GitHub App by @go-to-k in https://github.com/go-to-k/markgate/pull/94
+- chore: share instructions, skills and hooks between Claude Code and Codex by @go-to-k in https://github.com/go-to-k/markgate/pull/98
+- chore: harden the Bash hook gates' command matching (#99, #100) by @go-to-k in https://github.com/go-to-k/markgate/pull/101
+- ci: scope the workflow token to what each job needs by @go-to-k in https://github.com/go-to-k/markgate/pull/102
+- ci: lint workflows with zizmor for persisted credentials and broad permissions by @go-to-k in https://github.com/go-to-k/markgate/pull/103
+- ci: run zizmor only when a workflow, composite action or zizmor config changes by @go-to-k in https://github.com/go-to-k/markgate/pull/104
+
 ## [v0.4.5](https://github.com/go-to-k/markgate/compare/v0.4.4...v0.4.5) - 2026-11-11
 
 - ci: hold Dependabot version updates back for 7 days after a release by @go-to-k in https://github.com/go-to-k/markgate/pull/88
